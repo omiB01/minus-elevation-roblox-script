@@ -1,0 +1,2081 @@
+-- ============================================================================
+-- MASTER DEV HUB v2.0 | PART 1 OF 7: CORE_ENGINE_AND_CONSOLE
+-- ============================================================================
+if _G.MasterHubShutdown then
+	pcall(_G.MasterHubShutdown)
+end
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local TextChatService = game:GetService("TextChatService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local camera = Workspace.CurrentCamera
+
+local Hub = {
+	Alive = true,
+	Connections = {},
+	Highlights = {},
+	CleanupCallbacks = {},
+	ResetCallbacks = {},
+
+	-- Mutual-Exclusion Lock for Lobby Automation ("DIG", "CATS", or nil)
+	LobbyLock = nil,
+
+	-- Console Logging System ("BASIC", "DETAILED", "DEBUG")
+	Verbosity = "DETAILED",
+	LogHistory = {},
+	OnLogAdded = nil,
+
+	-- Comfortable Low-Glare Aesthetic Theme Palette
+	Theme = {
+		BgMain = Color3.fromRGB(19, 21, 27),
+		BgHeader = Color3.fromRGB(25, 28, 36),
+		BgCard = Color3.fromRGB(27, 30, 39),
+		BgInput = Color3.fromRGB(15, 17, 22),
+		BgConsole = Color3.fromRGB(13, 15, 20),
+		Border = Color3.fromRGB(48, 54, 70),
+		Accent = Color3.fromRGB(99, 132, 255),
+		AccentSoft = Color3.fromRGB(42, 54, 92),
+		Success = Color3.fromRGB(46, 160, 105),
+		Warning = Color3.fromRGB(215, 155, 55),
+		Danger = Color3.fromRGB(205, 65, 75),
+		TextMain = Color3.fromRGB(238, 241, 248),
+		TextSub = Color3.fromRGB(155, 164, 184),
+		TextMuted = Color3.fromRGB(105, 114, 134),
+	},
+
+	-- Shared Editable Parameters (with Game Defaults)
+	Defaults = {
+		WalkSpeed = 16,
+		StaminaRegen = 1,
+		SafeRadius = 20,
+		DigDelay = 0.85,
+	},
+	Config = {
+		WalkSpeed = 36,
+		StaminaRegen = 15,
+		SafeRadius = 20,
+		DigDelay = 0.85,
+	},
+}
+
+local LEVEL_RANK = {
+	ERROR = 0,
+	BASIC = 1,
+	DETAILED = 2,
+	DEBUG = 3,
+}
+
+function Hub.Log(level, moduleName, msg)
+	if not Hub.Alive then return end
+	local timestamp = os.date("%H:%M:%S")
+	local line = string.format("[%s] [%s] (%s) %s", timestamp, level, moduleName, tostring(msg))
+
+	table.insert(Hub.LogHistory, {level = level, text = line})
+	if #Hub.LogHistory > 150 then
+		table.remove(Hub.LogHistory, 1)
+	end
+
+	local currentRank = LEVEL_RANK[Hub.Verbosity] or 2
+	local msgRank = LEVEL_RANK[level] or 2
+	if msgRank <= currentRank then
+		if level == "ERROR" then
+			warn(line)
+		else
+			print(line)
+		end
+	end
+
+	if Hub.OnLogAdded then
+		pcall(Hub.OnLogAdded, level, line)
+	end
+end
+
+function Hub.SafeSpawn(moduleName, fn)
+	task.spawn(function()
+		local ok, err = xpcall(fn, function(e)
+			return debug.traceback(tostring(e), 2)
+		end)
+		if not ok and Hub.Alive then
+			Hub.Log("ERROR", moduleName, err)
+		end
+	end)
+end
+
+function Hub.AddConn(conn)
+	table.insert(Hub.Connections, conn)
+	return conn
+end
+
+function Hub.RegisterHighlight(key, hl)
+	if Hub.Highlights[key] and Hub.Highlights[key].Parent then
+		Hub.Highlights[key]:Destroy()
+	end
+	Hub.Highlights[key] = hl
+	return hl
+end
+
+function Hub.RemoveHighlight(key)
+	local hl = Hub.Highlights[key]
+	if hl and hl.Parent then
+		hl:Destroy()
+	end
+	Hub.Highlights[key] = nil
+end
+
+function Hub.RestoreCamera(savedCF)
+	camera.CameraType = Enum.CameraType.Custom
+	local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+	if hum then camera.CameraSubject = hum end
+	if savedCF then camera.CFrame = savedCF end
+end
+
+function Hub.UnfreezeCharacter(char)
+	if not char then return end
+	local root = char:FindFirstChild("HumanoidRootPart")
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if root then
+		root.Anchored = false
+		root.AssemblyLinearVelocity = Vector3.zero
+	end
+	if hum then
+		hum.PlatformStand = false
+		if hum.WalkSpeed == 0 then
+			hum.WalkSpeed = player:GetAttribute("WalkSpeed") or 16
+		end
+	end
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+			part.LocalTransparencyModifier = 0
+			part.Transparency = 0
+		elseif part:IsA("Decal") or part:IsA("Texture") then
+			part.Transparency = 0
+		end
+	end
+end
+
+function Hub.SafeTeleport(char, targetCF)
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not (char and root) then return end
+	Hub.UnfreezeCharacter(char)
+	char:PivotTo(targetCF)
+	task.wait(0.12)
+	Hub.UnfreezeCharacter(char)
+	char:PivotTo(targetCF)
+end
+
+function Hub.IsPositionSafe(checkPos, ignoreObj)
+	local entities = Workspace:FindFirstChild("Entities")
+	if not entities then return true end
+	local radius = Hub.Config.SafeRadius or 20
+
+	for _, ent in ipairs(entities:GetChildren()) do
+		local eye = ent:IsA("Model") and (ent:FindFirstChild("Head") or ent.PrimaryPart or ent:FindFirstChild("HumanoidRootPart")) or ent
+		if eye and eye:IsA("BasePart") then
+			local toPos = checkPos - eye.Position
+			if toPos.Magnitude <= radius then
+				local params = RaycastParams.new()
+				params.FilterType = Enum.RaycastFilterType.Exclude
+				params.FilterDescendantsInstances = {ent, player.Character, ignoreObj}
+				local hit = Workspace:Raycast(eye.Position, toPos, params)
+				if not hit or not hit.Instance.CanCollide then
+					return false
+				end
+			end
+		end
+	end
+	return true
+end
+
+function Hub.ResetAllStats()
+	for k, v in pairs(Hub.Defaults) do
+		Hub.Config[k] = v
+	end
+	for _, resetFn in ipairs(Hub.ResetCallbacks) do
+		pcall(resetFn)
+	end
+	Hub.Log("BASIC", "SYSTEM", "All stats & modifiers reset to game defaults.")
+end
+
+function Hub.Shutdown()
+	if not Hub.Alive then return end
+	Hub.Alive = false
+	Hub.LobbyLock = nil
+
+	for _, fn in ipairs(Hub.CleanupCallbacks) do
+		pcall(fn)
+	end
+	for _, conn in ipairs(Hub.Connections) do
+		if conn.Connected then conn:Disconnect() end
+	end
+	table.clear(Hub.Connections)
+
+	for key, hl in pairs(Hub.Highlights) do
+		if hl and hl.Parent then hl:Destroy() end
+	end
+	table.clear(Hub.Highlights)
+
+	Hub.UnfreezeCharacter(player.Character)
+	Hub.RestoreCamera(nil)
+
+	local oldGui = playerGui:FindFirstChild("MasterDevHubV2")
+	if oldGui then oldGui:Destroy() end
+
+	_G.MasterHubShutdown = nil
+	print("[MasterDevHub] Completely shut down & unloaded.")
+end
+_G.MasterHubShutdown = Hub.Shutdown
+
+-- ============================================================================
+-- MASTER DEV HUB v2.0 | PART 2A: UI_SHELL_AND_TABS
+-- ============================================================================
+local T = Hub.Theme
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "MasterDevHubV2"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = playerGui
+Hub.Gui = gui
+
+function Hub.StyleCard(frame, radius, strokeColor)
+	local c = Instance.new("UICorner", frame)
+	c.CornerRadius = UDim.new(0, radius or 8)
+	local s = Instance.new("UIStroke", frame)
+	s.Color = strokeColor or T.Border
+	s.Thickness = 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	return frame
+end
+
+function Hub.MakeButton(parent, text, bgColor, textColor)
+	local btn = Instance.new("TextButton", parent)
+	btn.BackgroundColor3 = bgColor or T.BgCard
+	btn.Text = text
+	btn.TextColor3 = textColor or T.TextMain
+	btn.Font = Enum.Font.GothamSemibold
+	btn.TextSize = 11
+	btn.AutoButtonColor = true
+	Hub.StyleCard(btn, 6, T.Border)
+	return btn
+end
+
+-- Reusable Editable Number Input + Per-Stat [RST] Button
+function Hub.CreateNumberControl(parent, labelText, configKey, minVal, maxVal, onChanged)
+	local row = Instance.new("Frame", parent)
+	row.Size = UDim2.new(1, 0, 0, 30)
+	row.BackgroundColor3 = T.BgCard
+	Hub.StyleCard(row, 6, T.Border)
+
+	local lbl = Instance.new("TextLabel", row)
+	lbl.Size = UDim2.new(1, -135, 1, 0)
+	lbl.Position = UDim2.new(0, 10, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = labelText
+	lbl.TextColor3 = T.TextSub
+	lbl.Font = Enum.Font.GothamMedium
+	lbl.TextSize = 11
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+
+	local box = Instance.new("TextBox", row)
+	box.Size = UDim2.new(0, 62, 0, 22)
+	box.Position = UDim2.new(1, -118, 0.5, -11)
+	box.BackgroundColor3 = T.BgInput
+	box.Text = tostring(Hub.Config[configKey])
+	box.PlaceholderText = tostring(Hub.Defaults[configKey])
+	box.TextColor3 = T.TextMain
+	box.Font = Enum.Font.Code
+	box.TextSize = 11
+	box.ClearTextOnFocus = false
+	Hub.StyleCard(box, 5, T.Border)
+
+	local rst = Hub.MakeButton(row, "RST", T.BgHeader, T.TextSub)
+	rst.Size = UDim2.new(0, 44, 0, 22)
+	rst.Position = UDim2.new(1, -50, 0.5, -11)
+	rst.TextSize = 10
+
+	local function applyValue(raw)
+		local num = tonumber(raw)
+		if num then
+			num = math.clamp(num, minVal, maxVal)
+			Hub.Config[configKey] = num
+			box.Text = tostring(num)
+			Hub.Log("DETAILED", "CONFIG", string.format("%s set to %s", labelText, tostring(num)))
+			if onChanged then pcall(onChanged, num) end
+		else
+			box.Text = tostring(Hub.Config[configKey])
+		end
+	end
+
+	box.FocusLost:Connect(function() applyValue(box.Text) end)
+	rst.MouseButton1Click:Connect(function()
+		local def = Hub.Defaults[configKey]
+		Hub.Config[configKey] = def
+		box.Text = tostring(def)
+		Hub.Log("DETAILED", "CONFIG", string.format("%s reset to default (%s)", labelText, tostring(def)))
+		if onChanged then pcall(onChanged, def) end
+	end)
+
+	table.insert(Hub.ResetCallbacks, function()
+		box.Text = tostring(Hub.Defaults[configKey])
+	end)
+	return row, box
+end
+
+-- Main Window Shell (490 x 430, Draggable, Low-Glare Slate)
+local main = Instance.new("Frame", gui)
+main.Name = "MainWindow"
+main.Size = UDim2.new(0, 490, 0, 430)
+main.Position = UDim2.new(0.5, -245, 0.5, -215)
+main.BackgroundColor3 = T.BgMain
+main.Active = true
+main.Draggable = true
+Hub.StyleCard(main, 10, T.Border)
+Hub.MainWindow = main
+
+local header = Instance.new("Frame", main)
+header.Size = UDim2.new(1, 0, 0, 36)
+header.BackgroundColor3 = T.BgHeader
+Hub.StyleCard(header, 10, T.Border)
+
+local titleLbl = Instance.new("TextLabel", header)
+titleLbl.Size = UDim2.new(1, -210, 1, 0)
+titleLbl.Position = UDim2.new(0, 12, 0, 0)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Text = "MASTER DEV HUB v2.0"
+titleLbl.TextColor3 = T.TextMain
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.TextSize = 12
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local btnResetAll = Hub.MakeButton(header, "RESET ALL", T.BgCard, T.Warning)
+btnResetAll.Size = UDim2.new(0, 76, 0, 24)
+btnResetAll.Position = UDim2.new(1, -166, 0.5, -12)
+btnResetAll.TextSize = 10
+btnResetAll.MouseButton1Click:Connect(function() Hub.ResetAllStats() end)
+
+local btnShutdown = Hub.MakeButton(header, "SHUTDOWN", T.Danger, Color3.new(1, 1, 1))
+btnShutdown.Size = UDim2.new(0, 78, 0, 24)
+btnShutdown.Position = UDim2.new(1, -84, 0.5, -12)
+btnShutdown.TextSize = 10
+btnShutdown.MouseButton1Click:Connect(function() Hub.Shutdown() end)
+
+local tabBar = Instance.new("Frame", main)
+tabBar.Size = UDim2.new(1, -20, 0, 28)
+tabBar.Position = UDim2.new(0, 10, 0, 42)
+tabBar.BackgroundTransparency = 1
+
+local tabLayout = Instance.new("UIListLayout", tabBar)
+tabLayout.FillDirection = Enum.FillDirection.Horizontal
+tabLayout.Padding = UDim.new(0, 6)
+
+local dockedHost = Instance.new("Frame", main)
+dockedHost.Size = UDim2.new(1, -20, 0, 224)
+dockedHost.Position = UDim2.new(0, 10, 0, 76)
+dockedHost.BackgroundColor3 = T.BgHeader
+Hub.StyleCard(dockedHost, 8, T.Border)
+-- ============================================================================
+-- MASTER DEV HUB v2.0 | PART 2B: TAB_SWITCHER_AND_CONSOLE
+-- ============================================================================
+Hub.Tabs = {}
+Hub.TabButtons = {}
+local activeTabName = "ROUND"
+
+function Hub.SelectTab(tabName)
+	activeTabName = tabName
+	for name, data in pairs(Hub.Tabs) do
+		local btn = Hub.TabButtons[name]
+		local isSelected = (name == tabName)
+		if btn then
+			btn.BackgroundColor3 = isSelected and T.Accent or T.BgCard
+			btn.TextColor3 = isSelected and Color3.new(1, 1, 1) or T.TextSub
+		end
+		if not data.IsPoppedOut then
+			data.Container.Visible = isSelected
+		end
+	end
+end
+
+function Hub.CreateTab(tabName, displayLabel)
+	local tabBtn = Hub.MakeButton(tabBar, displayLabel, T.BgCard, T.TextSub)
+	tabBtn.Size = UDim2.new(0.2, -5, 1, 0)
+	tabBtn.TextSize = 10
+	Hub.TabButtons[tabName] = tabBtn
+
+	local container = Instance.new("Frame", dockedHost)
+	container.Name = "Tab_" .. tabName
+	container.Size = UDim2.new(1, 0, 1, 0)
+	container.BackgroundTransparency = 1
+	container.Visible = false
+
+	local subBar = Instance.new("Frame", container)
+	subBar.Size = UDim2.new(1, -16, 0, 24)
+	subBar.Position = UDim2.new(0, 8, 0, 6)
+	subBar.BackgroundTransparency = 1
+
+	local subTitle = Instance.new("TextLabel", subBar)
+	subTitle.Size = UDim2.new(1, -80, 1, 0)
+	subTitle.BackgroundTransparency = 1
+	subTitle.Text = displayLabel .. " MODULE"
+	subTitle.TextColor3 = T.Accent
+	subTitle.Font = Enum.Font.GothamBold
+	subTitle.TextSize = 11
+	subTitle.TextXAlignment = Enum.TextXAlignment.Left
+
+	local popBtn = Hub.MakeButton(subBar, "POP OUT", T.BgCard, T.TextSub)
+	popBtn.Size = UDim2.new(0, 72, 0, 22)
+	popBtn.Position = UDim2.new(1, -72, 0, 1)
+	popBtn.TextSize = 10
+
+	local scroll = Instance.new("ScrollingFrame", container)
+	scroll.Size = UDim2.new(1, -16, 1, -38)
+	scroll.Position = UDim2.new(0, 8, 0, 32)
+	scroll.BackgroundTransparency = 1
+	scroll.BorderSizePixel = 0
+	scroll.ScrollBarThickness = 4
+	scroll.ScrollBarImageColor3 = T.Accent
+	scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+
+	local list = Instance.new("UIListLayout", scroll)
+	list.Padding = UDim.new(0, 6)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+
+	local tabData = {
+		Container = container,
+		Scroll = scroll,
+		IsPoppedOut = false,
+		FloatWin = nil,
+	}
+	Hub.Tabs[tabName] = tabData
+
+	popBtn.MouseButton1Click:Connect(function()
+		if not tabData.IsPoppedOut then
+			tabData.IsPoppedOut = true
+			popBtn.Text = "DOCK BACK"
+			popBtn.BackgroundColor3 = T.AccentSoft
+
+			local floatWin = Instance.new("Frame", gui)
+			floatWin.Name = "Float_" .. tabName
+			floatWin.Size = UDim2.new(0, 340, 0, 260)
+			floatWin.Position = UDim2.new(0.5, 255, 0.5, -130)
+			floatWin.BackgroundColor3 = T.BgMain
+			floatWin.Active = true
+			floatWin.Draggable = true
+			Hub.StyleCard(floatWin, 9, T.Accent)
+
+			container.Parent = floatWin
+			container.Visible = true
+			tabData.FloatWin = floatWin
+			Hub.Log("DETAILED", "UI", displayLabel .. " tab popped out to floating window.")
+		else
+			tabData.IsPoppedOut = false
+			popBtn.Text = "POP OUT"
+			popBtn.BackgroundColor3 = T.BgCard
+
+			container.Parent = dockedHost
+			container.Visible = (activeTabName == tabName)
+			if tabData.FloatWin then
+				tabData.FloatWin:Destroy()
+				tabData.FloatWin = nil
+			end
+			Hub.Log("DETAILED", "UI", displayLabel .. " tab docked back into main window.")
+		end
+	end)
+
+	tabBtn.MouseButton1Click:Connect(function()
+		Hub.SelectTab(tabName)
+	end)
+
+	return scroll
+end
+
+Hub.TabScrolls = {
+	ROUND = Hub.CreateTab("ROUND", "ROUND"),
+	ITEMS = Hub.CreateTab("ITEMS", "ITEMS"),
+	LOBBY = Hub.CreateTab("LOBBY", "LOBBY"),
+	BOOST = Hub.CreateTab("BOOST", "BOOST / FX"),
+	GUIDE = Hub.CreateTab("GUIDE", "GUIDE"),
+}
+Hub.SelectTab("ROUND")
+
+-- Persistent Bottom Console Bar
+local consoleDock = Instance.new("Frame", main)
+consoleDock.Size = UDim2.new(1, -20, 0, 118)
+consoleDock.Position = UDim2.new(0, 10, 0, 306)
+consoleDock.BackgroundColor3 = T.BgConsole
+Hub.StyleCard(consoleDock, 8, T.Border)
+
+local consoleInner = Instance.new("Frame", consoleDock)
+consoleInner.Size = UDim2.new(1, 0, 1, 0)
+consoleInner.BackgroundTransparency = 1
+
+local cHeader = Instance.new("Frame", consoleInner)
+cHeader.Size = UDim2.new(1, -12, 0, 24)
+cHeader.Position = UDim2.new(0, 6, 0, 3)
+cHeader.BackgroundTransparency = 1
+
+local cTitle = Instance.new("TextLabel", cHeader)
+cTitle.Size = UDim2.new(0, 110, 1, 0)
+cTitle.BackgroundTransparency = 1
+cTitle.Text = "LIVE CONSOLE"
+cTitle.TextColor3 = T.TextSub
+cTitle.Font = Enum.Font.GothamBold
+cTitle.TextSize = 10
+cTitle.TextXAlignment = Enum.TextXAlignment.Left
+
+local btnVerbosity = Hub.MakeButton(cHeader, "LOG: DETAILED", T.BgCard, T.Accent)
+btnVerbosity.Size = UDim2.new(0, 102, 0, 20)
+btnVerbosity.Position = UDim2.new(1, -228, 0.5, -10)
+btnVerbosity.TextSize = 9
+
+local btnClearLog = Hub.MakeButton(cHeader, "CLEAR", T.BgCard, T.TextSub)
+btnClearLog.Size = UDim2.new(0, 50, 0, 20)
+btnClearLog.Position = UDim2.new(1, -122, 0.5, -10)
+btnClearLog.TextSize = 9
+
+local btnPopConsole = Hub.MakeButton(cHeader, "POP OUT", T.BgCard, T.TextSub)
+btnPopConsole.Size = UDim2.new(0, 66, 0, 20)
+btnPopConsole.Position = UDim2.new(1, -66, 0.5, -10)
+btnPopConsole.TextSize = 9
+
+local cScroll = Instance.new("ScrollingFrame", consoleInner)
+cScroll.Size = UDim2.new(1, -12, 1, -30)
+cScroll.Position = UDim2.new(0, 6, 0, 27)
+cScroll.BackgroundTransparency = 1
+cScroll.BorderSizePixel = 0
+cScroll.ScrollBarThickness = 4
+cScroll.ScrollBarImageColor3 = T.Border
+cScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+
+local cList = Instance.new("UIListLayout", cScroll)
+cList.Padding = UDim.new(0, 2)
+
+local function rebuildConsoleLines()
+	for _, ch in ipairs(cScroll:GetChildren()) do
+		if ch:IsA("TextLabel") then ch:Destroy() end
+	end
+	local currentRank = LEVEL_RANK[Hub.Verbosity] or 2
+	for _, entry in ipairs(Hub.LogHistory) do
+		if (LEVEL_RANK[entry.level] or 2) <= currentRank then
+			local l = Instance.new("TextLabel", cScroll)
+			l.Size = UDim2.new(1, -6, 0, 14)
+			l.AutomaticSize = Enum.AutomaticSize.Y
+			l.BackgroundTransparency = 1
+			l.Font = Enum.Font.Code
+			l.TextSize = 10
+			l.TextWrapped = true
+			l.TextXAlignment = Enum.TextXAlignment.Left
+			l.Text = entry.text
+			l.TextColor3 = (entry.level == "ERROR") and Color3.fromRGB(255, 110, 115)
+				or (entry.level == "BASIC") and Color3.fromRGB(130, 235, 175)
+				or (entry.level == "DEBUG") and T.TextMuted
+				or T.TextSub
+		end
+	end
+	cScroll.CanvasPosition = Vector2.new(0, 99999)
+end
+
+Hub.OnLogAdded = rebuildConsoleLines
+
+local verbModes = {"BASIC", "DETAILED", "DEBUG"}
+local verbIdx = 2
+btnVerbosity.MouseButton1Click:Connect(function()
+	verbIdx = (verbIdx % #verbModes) + 1
+	Hub.Verbosity = verbModes[verbIdx]
+	btnVerbosity.Text = "LOG: " .. Hub.Verbosity
+	rebuildConsoleLines()
+end)
+
+btnClearLog.MouseButton1Click:Connect(function()
+	table.clear(Hub.LogHistory)
+	rebuildConsoleLines()
+end)
+
+local isConsolePopped = false
+local consoleFloat = nil
+btnPopConsole.MouseButton1Click:Connect(function()
+	if not isConsolePopped then
+		isConsolePopped = true
+		btnPopConsole.Text = "DOCK"
+		btnPopConsole.BackgroundColor3 = T.AccentSoft
+
+		consoleFloat = Instance.new("Frame", gui)
+		consoleFloat.Name = "FloatConsole"
+		consoleFloat.Size = UDim2.new(0, 440, 0, 220)
+		consoleFloat.Position = UDim2.new(0.5, -220, 1, -240)
+		consoleFloat.BackgroundColor3 = T.BgConsole
+		consoleFloat.Active = true
+		consoleFloat.Draggable = true
+		Hub.StyleCard(consoleFloat, 9, T.Accent)
+
+		consoleInner.Parent = consoleFloat
+	else
+		isConsolePopped = false
+		btnPopConsole.Text = "POP OUT"
+		btnPopConsole.BackgroundColor3 = T.BgCard
+
+		consoleInner.Parent = consoleDock
+		if consoleFloat then
+			consoleFloat:Destroy()
+			consoleFloat = nil
+		end
+	end
+end)
+-- ============================================================================
+-- MASTER DEV HUB v2.0 | PART 3A: ROUND_UI_AND_TOGGLES
+-- ============================================================================
+local roundScroll = Hub.TabScrolls.ROUND
+Hub.Round = {
+	EspMode = "OFF", -- "OFF", "HIGHLIGHT", "NAME", "BOTH"
+	ShieldOn = false,
+	ButtonEspOn = false,
+	AutoButtonsOn = false,
+	RadarVisible = true,
+}
+
+local rGrid = Instance.new("Frame", roundScroll)
+rGrid.Size = UDim2.new(1, 0, 0, 62)
+rGrid.BackgroundTransparency = 1
+
+local rGridLayout = Instance.new("UIGridLayout", rGrid)
+rGridLayout.CellSize = UDim2.new(0.5, -4, 0, 28)
+rGridLayout.CellPadding = UDim2.new(0, 6, 0, 6)
+
+local btnEntESP = Hub.MakeButton(rGrid, "[X] Entity ESP: OFF", T.BgCard, T.TextMain)
+local btnShield = Hub.MakeButton(rGrid, "[C] Repulsion Shield: OFF", T.BgCard, T.TextMain)
+local btnBtnESP = Hub.MakeButton(rGrid, "[V] Button ESP: OFF", T.BgCard, T.TextMain)
+local btnAutoBtn = Hub.MakeButton(rGrid, "[B] Safe Auto-Buttons: OFF", T.BgCard, T.TextMain)
+
+Hub.CreateNumberControl(roundScroll, "Shield / LoS Safe Radius (studs)", "SafeRadius", 5, 100)
+
+local radarCard = Instance.new("Frame", roundScroll)
+radarCard.Size = UDim2.new(1, 0, 0, 128)
+radarCard.BackgroundColor3 = T.BgInput
+Hub.StyleCard(radarCard, 7, T.Border)
+
+local radarHdr = Instance.new("TextLabel", radarCard)
+radarHdr.Size = UDim2.new(1, -14, 0, 20)
+radarHdr.Position = UDim2.new(0, 8, 0, 2)
+radarHdr.BackgroundTransparency = 1
+radarHdr.Text = "LIVE ENTITY RADAR [U: Toggle] — Active: 0"
+radarHdr.TextColor3 = T.Accent
+radarHdr.Font = Enum.Font.GothamBold
+radarHdr.TextSize = 10
+radarHdr.TextXAlignment = Enum.TextXAlignment.Left
+
+local radarList = Instance.new("ScrollingFrame", radarCard)
+radarList.Size = UDim2.new(1, -10, 1, -24)
+radarList.Position = UDim2.new(0, 5, 0, 22)
+radarList.BackgroundTransparency = 1
+radarList.BorderSizePixel = 0
+radarList.ScrollBarThickness = 3
+radarList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Instance.new("UIListLayout", radarList).Padding = UDim.new(0, 3)
+
+local radarRows = {}
+local espModes = {"OFF", "HIGHLIGHT", "NAME", "BOTH"}
+local espIdx = 1
+
+function Hub.Round.CycleEntityESP()
+	espIdx = (espIdx % #espModes) + 1
+	Hub.Round.EspMode = espModes[espIdx]
+	btnEntESP.Text = "[X] Entity ESP: " .. Hub.Round.EspMode
+	btnEntESP.BackgroundColor3 = (Hub.Round.EspMode ~= "OFF") and T.AccentSoft or T.BgCard
+	Hub.Log("DETAILED", "ROUND", "Entity ESP switched to " .. Hub.Round.EspMode)
+end
+
+function Hub.Round.ToggleShield()
+	Hub.Round.ShieldOn = not Hub.Round.ShieldOn
+	btnShield.Text = "[C] Repulsion Shield: " .. (Hub.Round.ShieldOn and "ON" or "OFF")
+	btnShield.BackgroundColor3 = Hub.Round.ShieldOn and T.Success or T.BgCard
+
+	if Hub.Round.ShieldOn and player.Character then
+		local hl = Instance.new("Highlight")
+		hl.FillColor = Color3.fromRGB(0, 225, 255)
+		hl.OutlineColor = Color3.new(1, 1, 1)
+		hl.FillTransparency = 0.55
+		hl.Adornee = player.Character
+		hl.Parent = player.Character
+		Hub.RegisterHighlight("SelfShieldGlow", hl)
+	else
+		Hub.RemoveHighlight("SelfShieldGlow")
+	end
+	Hub.Log("BASIC", "ROUND", "Repulsion Shield: " .. (Hub.Round.ShieldOn and "ON" or "OFF"))
+end
+
+function Hub.Round.ToggleButtonESP()
+	Hub.Round.ButtonEspOn = not Hub.Round.ButtonEspOn
+	btnBtnESP.Text = "[V] Button ESP: " .. (Hub.Round.ButtonEspOn and "ON" or "OFF")
+	btnBtnESP.BackgroundColor3 = Hub.Round.ButtonEspOn and T.Success or T.BgCard
+	Hub.Log("DETAILED", "ROUND", "Button ESP: " .. (Hub.Round.ButtonEspOn and "ON" or "OFF"))
+end
+
+function Hub.Round.ToggleRadar()
+	Hub.Round.RadarVisible = not Hub.Round.RadarVisible
+	radarCard.Visible = Hub.Round.RadarVisible
+	Hub.Log("DEBUG", "ROUND", "Entity Radar visible: " .. tostring(Hub.Round.RadarVisible))
+end
+-- ============================================================================
+-- MASTER DEV HUB v2.0 | PART 3B: ROUND_LOGIC_AND_RADAR_LOOP
+-- ============================================================================
+local function checkEntityLoS(ent, char, root)
+	if not (ent and char and root) then return false end
+	local eye = ent:IsA("Model") and (ent:FindFirstChild("Head") or ent.PrimaryPart or ent:FindFirstChild("HumanoidRootPart")) or ent
+	if not (eye and eye:IsA("BasePart")) then return false end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = {ent, char}
+	local hit = Workspace:Raycast(eye.Position, root.Position - eye.Position, params)
+	return (not hit or not hit.Instance.CanCollide)
+end
+
+function Hub.Round.ToggleAutoButtons()
+	Hub.Round.AutoButtonsOn = not Hub.Round.AutoButtonsOn
+	btnAutoBtn.Text = "[B] Safe Auto-Buttons: " .. (Hub.Round.AutoButtonsOn and "ON" or "OFF")
+	btnAutoBtn.BackgroundColor3 = Hub.Round.AutoButtonsOn and T.Success or T.BgCard
+	Hub.Log("BASIC", "ROUND", "Safe Auto-Buttons: " .. (Hub.Round.AutoButtonsOn and "ON" or "OFF"))
+
+	if Hub.Round.AutoButtonsOn then
+		Hub.SafeSpawn("AutoButtons", function()
+			local char = player.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			if not root then Hub.Round.AutoButtonsOn = false return end
+
+			local startCF = root.CFrame
+			local startCamCF = camera.CFrame
+
+			while Hub.Alive and Hub.Round.AutoButtonsOn do
+				local buttonsFolder = Workspace:FindFirstChild("Buttons") or Workspace
+				local targetPrompt, targetPart = nil, nil
+
+				for _, obj in ipairs(buttonsFolder:GetDescendants()) do
+					if obj:IsA("ProximityPrompt") and obj.Enabled then
+						local p = obj.Parent
+						if p and p:IsA("BasePart") and Hub.IsPositionSafe(p.Position + Vector3.new(0, 3, 0), p) then
+							targetPrompt = obj
+							targetPart = p
+							break
+						end
+					end
+				end
+
+				if not targetPrompt then
+					Hub.Log("BASIC", "AutoButtons", "All accessible buttons pressed! Returning to start.")
+					break
+				end
+
+				Hub.Log("DETAILED", "AutoButtons", "Pressing button: " .. targetPart.Name)
+				local standPos = targetPart.Position + Vector3.new(0, 3, 0)
+				camera.CameraType = Enum.CameraType.Scriptable
+				Hub.SafeTeleport(char, CFrame.new(standPos))
+				camera.CFrame = CFrame.lookAt(standPos + Vector3.new(0, 2, 0.05), targetPart.Position)
+				task.wait(0.18)
+
+				targetPrompt:InputHoldBegin()
+				if targetPrompt.HoldDuration > 0 then task.wait(targetPrompt.HoldDuration + 0.05) end
+				targetPrompt:InputHoldEnd()
+				task.wait(0.3)
+			end
+
+			Hub.Round.AutoButtonsOn = false
+			btnAutoBtn.Text = "[B] Safe Auto-Buttons: OFF"
+			btnAutoBtn.BackgroundColor3 = T.BgCard
+			Hub.SafeTeleport(char, startCF)
+			Hub.RestoreCamera(startCamCF)
+		end)
+	end
+end
+
+btnEntESP.MouseButton1Click:Connect(Hub.Round.CycleEntityESP)
+btnShield.MouseButton1Click:Connect(Hub.Round.ToggleShield)
+btnBtnESP.MouseButton1Click:Connect(Hub.Round.ToggleButtonESP)
+btnAutoBtn.MouseButton1Click:Connect(Hub.Round.ToggleAutoButtons)
+
+local roundTick = 0
+Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
+	if not Hub.Alive then return end
+	local entitiesFolder = Workspace:FindFirstChild("Entities")
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+
+	if Hub.Round.ShieldOn and entitiesFolder and root then
+		local pushRadius = Hub.Config.SafeRadius or 20
+		for _, ent in ipairs(entitiesFolder:GetChildren()) do
+			local entRoot = ent:IsA("Model") and (ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart) or ent
+			if entRoot and entRoot:IsA("BasePart") then
+				local diff = entRoot.Position - root.Position
+				if diff.Magnitude > 0.1 and diff.Magnitude <= pushRadius then
+					entRoot.CFrame = entRoot.CFrame + (diff.Unit * (pushRadius - diff.Magnitude + 1.5))
+				end
+			end
+		end
+	end
+
+	roundTick += dt
+	if roundTick < 0.25 then return end
+	roundTick = 0
+
+	local activeEnts = entitiesFolder and entitiesFolder:GetChildren() or {}
+	radarHdr.Text = string.format("LIVE ENTITY RADAR [U: Toggle] — Active: %d", #activeEnts)
+
+	local seen = {}
+	for _, ent in ipairs(activeEnts) do
+		seen[ent] = true
+		local tint = ent:GetAttribute("Tint") or Color3.fromRGB(255, 95, 95)
+
+		local showHL = (Hub.Round.EspMode == "HIGHLIGHT" or Hub.Round.EspMode == "BOTH")
+		local hl = ent:FindFirstChild("HubEntityHL")
+		if showHL then
+			if not hl then
+				hl = Instance.new("Highlight", ent)
+				hl.Name = "HubEntityHL"
+			end
+			hl.FillColor = tint
+			hl.OutlineColor = Color3.new(1, 1, 1)
+			hl.FillTransparency = 0.45
+		elseif hl then
+			hl:Destroy()
+		end
+
+		local showName = (Hub.Round.EspMode == "NAME" or Hub.Round.EspMode == "BOTH")
+		local head = ent:IsA("Model") and (ent:FindFirstChild("Head") or ent.PrimaryPart) or ent
+		if head and head:IsA("BasePart") then
+			local bb = head:FindFirstChild("HubEntityBB")
+			if showName then
+				if not bb then
+					bb = Instance.new("BillboardGui", head)
+					bb.Name = "HubEntityBB"
+					bb.Size = UDim2.new(0, 140, 0, 26)
+					bb.StudsOffset = Vector3.new(0, 3.2, 0)
+					bb.AlwaysOnTop = true
+					local tl = Instance.new("TextLabel", bb)
+					tl.Size = UDim2.new(1, 0, 1, 0)
+					tl.BackgroundTransparency = 1
+					tl.Font = Enum.Font.GothamBold
+					tl.TextSize = 11
+					tl.TextStrokeTransparency = 0.3
+				end
+				local lbl = bb:FindFirstChildOfClass("TextLabel")
+				if lbl then
+					lbl.Text = ent.Name
+					lbl.TextColor3 = tint
+				end
+			elseif bb then
+				bb:Destroy()
+			end
+		end
+
+		if Hub.Round.RadarVisible then
+			local row = radarRows[ent]
+			if not row then
+				row = Instance.new("TextLabel", radarList)
+				row.Size = UDim2.new(1, -4, 0, 20)
+				row.BackgroundColor3 = T.BgCard
+				row.Font = Enum.Font.Code
+				row.TextSize = 10
+				row.TextXAlignment = Enum.TextXAlignment.Left
+				Hub.StyleCard(row, 4, T.Border)
+				radarRows[ent] = row
+			end
+			local dist = (head and head:IsA("BasePart") and root) and math.floor((head.Position - root.Position).Magnitude) or 0
+			local sightMax = tonumber(ent:GetAttribute("SightMax")) or 200
+			local inSight = checkEntityLoS(ent, char, root)
+			local tag = (inSight and dist <= sightMax) and "IN SIGHT (ALERT!)" or (inSight and "IN SIGHT (FAR)" or "HIDDEN")
+			row.TextColor3 = (tag == "IN SIGHT (ALERT!)") and Color3.fromRGB(255, 110, 115)
+				or (tag == "IN SIGHT (FAR)") and Color3.fromRGB(255, 205, 110)
+				or Color3.fromRGB(120, 235, 165)
+			row.Text = string.format(" %s [%dm] | %s | Diff:%s Spd:%s",
+				ent.Name, dist, tag, tostring(ent:GetAttribute("Difficulty") or "?"), tostring(ent:GetAttribute("WalkSpeedMax") or "?"))
+		end
+	end
+
+	for ent, row in pairs(radarRows) do
+		if not seen[ent] then
+			row:Destroy()
+			radarRows[ent] = nil
+		end
+	end
+
+	local btnFolder = Workspace:FindFirstChild("Buttons")
+	if btnFolder then
+		for _, obj in ipairs(btnFolder:GetDescendants()) do
+			if obj:IsA("ProximityPrompt") and obj.Parent and obj.Parent:IsA("BasePart") then
+				local bhl = obj.Parent:FindFirstChild("HubButtonHL")
+				if Hub.Round.ButtonEspOn and obj.Enabled then
+					if not bhl then
+						bhl = Instance.new("Highlight", obj.Parent)
+						bhl.Name = "HubButtonHL"
+						bhl.FillColor = Color3.fromRGB(70, 235, 130)
+						bhl.OutlineColor = Color3.new(1, 1, 1)
+						bhl.FillTransparency = 0.4
+					end
+				elseif bhl then
+					bhl:Destroy()
+				end
+			end
+		end
+	end
+end))
+
+table.insert(Hub.CleanupCallbacks, function()
+	for _, d in ipairs(Workspace:GetDescendants()) do
+		if d.Name == "HubEntityHL" or d.Name == "HubEntityBB" or d.Name == "HubButtonHL" then
+			d:Destroy()
+		end
+	end
+end)
+-- ============================================================================
+-- MASTER DEV HUB v2.0 | PART 4A: ITEMS_UI_AND_HIGHLIGHTS
+-- ============================================================================
+local itemsScroll = Hub.TabScrolls.ITEMS
+Hub.Items = {
+	Collecting = false,
+	FilterMode = "ALL", -- "ALL" or "SPECIFIC"
+	SelectedTypes = {},
+	EspTypes = {},
+	AllEspOn = false,
+}
+
+local itemColors = {}
+local itemRows = {}
+local itemHighlights = {}
+local collectedModels = {}
+local visitedSafeCFrames = {}
+
+local function getCategoryColor(name)
+	if itemColors[name] then return itemColors[name] end
+	local hash = 0
+	for i = 1, #name do
+		hash = (hash * 31 + string.byte(name, i)) % 360
+	end
+	local col = Color3.fromHSV(hash / 360, 0.85, 1)
+	itemColors[name] = col
+	return col
+end
+
+local itemHeaderCard = Instance.new("Frame", itemsScroll)
+itemHeaderCard.Size = UDim2.new(1, 0, 0, 26)
+itemHeaderCard.BackgroundColor3 = T.BgCard
+Hub.StyleCard(itemHeaderCard, 6, T.Border)
+
+local itemCountLbl = Instance.new("TextLabel", itemHeaderCard)
+itemCountLbl.Size = UDim2.new(1, -16, 1, 0)
+itemCountLbl.Position = UDim2.new(0, 8, 0, 0)
+itemCountLbl.BackgroundTransparency = 1
+itemCountLbl.Text = "Uncollected Items: 0 | Status: Idle"
+itemCountLbl.TextColor3 = T.TextMain
+itemCountLbl.Font = Enum.Font.GothamMedium
+itemCountLbl.TextSize = 11
+itemCountLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local btnStartGrab = Hub.MakeButton(itemsScroll, "[L] START SAFE GRAB", T.Success, Color3.new(1, 1, 1))
+btnStartGrab.Size = UDim2.new(1, 0, 0, 28)
+
+local iRow2 = Instance.new("Frame", itemsScroll)
+iRow2.Size = UDim2.new(1, 0, 0, 26)
+iRow2.BackgroundTransparency = 1
+
+local btnItemMode = Hub.MakeButton(iRow2, "Mode: COLLECT ALL", T.AccentSoft, T.TextMain)
+btnItemMode.Size = UDim2.new(0.62, -3, 1, 0)
+btnItemMode.TextSize = 10
+
+local btnAllItemESP = Hub.MakeButton(iRow2, "ESP: ALL OFF", T.BgCard, T.TextSub)
+btnAllItemESP.Size = UDim2.new(0.38, -3, 1, 0)
+btnAllItemESP.Position = UDim2.new(0.62, 6, 0, 0)
+btnAllItemESP.TextSize = 10
+
+local catListFrame = Instance.new("Frame", itemsScroll)
+catListFrame.Size = UDim2.new(1, 0, 0, 0)
+catListFrame.AutomaticSize = Enum.AutomaticSize.Y
+catListFrame.BackgroundTransparency = 1
+Instance.new("UIListLayout", catListFrame).Padding = UDim.new(0, 4)
+
+local function getMapItems()
+	local folder = Workspace:FindFirstChild("Items")
+	if not folder then return {} end
+
+	for model, _ in pairs(collectedModels) do
+		if not model or not model.Parent then
+			collectedModels[model] = nil
+		end
+	end
+
+	local found = {}
+	for _, item in ipairs(folder:GetChildren()) do
+		if not collectedModels[item] then
+			local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
+			local part = prompt and prompt.Parent
+			if prompt and prompt.Enabled and part and part:IsA("BasePart") then
+				table.insert(found, {model = item, name = item.Name, prompt = prompt, part = part})
+			end
+		end
+	end
+	return found
+end
+
+local function updateItemHighlights(items)
+	local valid = {}
+	for _, entry in ipairs(items) do
+		if Hub.Items.EspTypes[entry.name] then
+			valid[entry.model] = true
+			if not itemHighlights[entry.model] or not itemHighlights[entry.model].Parent then
+				local hl = Instance.new("Highlight")
+				hl.Name = "HubItemCatESP"
+				hl.FillColor = getCategoryColor(entry.name)
+				hl.OutlineColor = Color3.new(1, 1, 1)
+				hl.FillTransparency = 0.45
+				hl.Adornee = entry.model
+				hl.Parent = entry.model
+				itemHighlights[entry.model] = hl
+			end
+		end
+	end
+
+	for model, hl in pairs(itemHighlights) do
+		if not valid[model] or not model or not model.Parent then
+			if hl and hl.Parent then hl:Destroy() end
+			itemHighlights[model] = nil
+		end
+	end
+end
+
+table.insert(Hub.CleanupCallbacks, function()
+	for _, hl in pairs(itemHighlights) do
+		if hl and hl.Parent then hl:Destroy() end
+	end
+	table.clear(itemHighlights)
+end)
+-- ============================================================================
+-- MASTER DEV HUB v2.0 | PART 4B: ITEMS_GRAB_LOOP_AND_REFRESH
+-- ============================================================================
+function Hub.Items.RefreshUI(statusText)
+	local items = getMapItems()
+	local counts = {}
+	for _, entry in ipairs(items) do
+		counts[entry.name] = (counts[entry.name] or 0) + 1
+	end
+
+	itemCountLbl.Text = string.format("Uncollected: %d | %s", #items, statusText or (Hub.Items.Collecting and "Collecting..." or "Idle"))
+	updateItemHighlights(items)
+
+	for name, row in pairs(itemRows) do
+		if not counts[name] then
+			row.holder:Destroy()
+			itemRows[name] = nil
+		end
+	end
+
+	for name, qty in pairs(counts) do
+		local row = itemRows[name]
+		local catCol = getCategoryColor(name)
+
+		if not row then
+			local holder = Instance.new("Frame", catListFrame)
+			holder.Size = UDim2.new(1, 0, 0, 24)
+			holder.BackgroundTransparency = 1
+
+			local grabBtn = Hub.MakeButton(holder, "", T.BgCard, T.TextMain)
+			grabBtn.Size = UDim2.new(1, -60, 1, 0)
+			grabBtn.TextSize = 10
+			grabBtn.TextXAlignment = Enum.TextXAlignment.Left
+
+			local espBtn = Hub.MakeButton(holder, "ESP", T.BgCard, T.TextSub)
+			espBtn.Size = UDim2.new(0, 54, 1, 0)
+			espBtn.Position = UDim2.new(1, -54, 0, 0)
+			espBtn.TextSize = 10
+
+			row = {holder = holder, grabBtn = grabBtn, espBtn = espBtn}
+			itemRows[name] = row
+
+			grabBtn.MouseButton1Click:Connect(function()
+				Hub.Items.SelectedTypes[name] = not Hub.Items.SelectedTypes[name]
+				Hub.Items.FilterMode = "SPECIFIC"
+				btnItemMode.Text = "Mode: SPECIFIC ONLY"
+				btnItemMode.BackgroundColor3 = T.Warning
+				Hub.Items.RefreshUI()
+			end)
+
+			espBtn.MouseButton1Click:Connect(function()
+				Hub.Items.EspTypes[name] = not Hub.Items.EspTypes[name]
+				Hub.Log("DEBUG", "ITEMS", string.format("Category ESP [%s]: %s", name, tostring(Hub.Items.EspTypes[name])))
+				Hub.Items.RefreshUI()
+			end)
+		end
+
+		local isPicked = (Hub.Items.FilterMode == "ALL") or Hub.Items.SelectedTypes[name]
+		row.grabBtn.BackgroundColor3 = isPicked and T.Success or T.BgCard
+		row.grabBtn.Text = string.format("  [%s] %s (x%d)", isPicked and "✓" or " ", name, qty)
+
+		local isEspOn = Hub.Items.EspTypes[name] == true
+		row.espBtn.BackgroundColor3 = isEspOn and catCol or T.BgCard
+		row.espBtn.TextColor3 = isEspOn and Color3.new(1, 1, 1) or T.TextSub
+		row.espBtn.Text = isEspOn and "ESP ON" or "ESP"
+	end
+end
+
+local function getSafeReturnCF(startCF)
+	if startCF and Hub.IsPositionSafe(startCF.Position, nil) then return startCF end
+	for i = #visitedSafeCFrames, 1, -1 do
+		if Hub.IsPositionSafe(visitedSafeCFrames[i].Position, nil) then
+			return visitedSafeCFrames[i]
+		end
+	end
+	return startCF
+end
+
+function Hub.Items.ToggleCollect()
+	Hub.Items.Collecting = not Hub.Items.Collecting
+	btnStartGrab.Text = Hub.Items.Collecting and "[L] STOP SAFE GRAB" or "[L] START SAFE GRAB"
+	btnStartGrab.BackgroundColor3 = Hub.Items.Collecting and T.Danger or T.Success
+	Hub.Log("BASIC", "ITEMS", "Safe Item Collector: " .. (Hub.Items.Collecting and "STARTED" or "STOPPED"))
+
+	if Hub.Items.Collecting then
+		Hub.SafeSpawn("ItemCollector", function()
+			local char = player.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			if not root then Hub.Items.Collecting = false return end
+
+			local startCF = root.CFrame
+			local startCamCF = camera.CFrame
+			table.clear(visitedSafeCFrames)
+
+			while Hub.Alive and Hub.Items.Collecting do
+				char = player.Character
+				root = char and char:FindFirstChild("HumanoidRootPart")
+				if not root then break end
+
+				local candidates = {}
+				for _, entry in ipairs(getMapItems()) do
+					if Hub.Items.FilterMode == "ALL" or Hub.Items.SelectedTypes[entry.name] then
+						entry.dist = (entry.part.Position - root.Position).Magnitude
+						table.insert(candidates, entry)
+					end
+				end
+
+				if #candidates == 0 then
+					Hub.Log("BASIC", "ITEMS", "All matching items collected! Returning safely.")
+					break
+				end
+
+				table.sort(candidates, function(a, b) return a.dist < b.dist end)
+
+				local safeTarget = nil
+				for _, entry in ipairs(candidates) do
+					if Hub.IsPositionSafe(entry.part.Position + Vector3.new(0, 3, 0), entry.model) then
+						safeTarget = entry
+						break
+					end
+				end
+
+				if not safeTarget then
+					Hub.Items.RefreshUI("Entity near item! Waiting...")
+					Hub.Log("DETAILED", "ITEMS", "Entity within LoS radius—holding at safe spot...")
+					Hub.SafeTeleport(char, getSafeReturnCF(startCF))
+					Hub.RestoreCamera(nil)
+					task.wait(1.5)
+					continue
+				end
+
+				Hub.Items.RefreshUI("Grabbing " .. safeTarget.name)
+				Hub.Log("DETAILED", "ITEMS", "Grabbing: " .. safeTarget.name)
+				camera.CameraType = Enum.CameraType.Scriptable
+
+				local pos = safeTarget.part.Position + Vector3.new(0, 3, 0)
+				local targetCF = CFrame.new(pos)
+				Hub.SafeTeleport(char, targetCF)
+				camera.CFrame = CFrame.lookAt(pos + Vector3.new(0, 2, 0.05), safeTarget.part.Position)
+				table.insert(visitedSafeCFrames, targetCF)
+				task.wait(0.12)
+
+				safeTarget.prompt:InputHoldBegin()
+				if safeTarget.prompt.HoldDuration > 0 then
+					task.wait(safeTarget.prompt.HoldDuration + 0.05)
+				end
+				safeTarget.prompt:InputHoldEnd()
+
+				collectedModels[safeTarget.model] = true
+				Hub.Items.RefreshUI()
+				task.wait(0.25)
+			end
+
+			Hub.Items.Collecting = false
+			btnStartGrab.Text = "[L] START SAFE GRAB"
+			btnStartGrab.BackgroundColor3 = T.Success
+			Hub.SafeTeleport(char, getSafeReturnCF(startCF))
+			Hub.RestoreCamera(startCamCF)
+			Hub.Items.RefreshUI("Idle")
+		end)
+	end
+end
+
+btnStartGrab.MouseButton1Click:Connect(Hub.Items.ToggleCollect)
+
+btnItemMode.MouseButton1Click:Connect(function()
+	Hub.Items.FilterMode = (Hub.Items.FilterMode == "ALL") and "SPECIFIC" or "ALL"
+	btnItemMode.Text = "Mode: " .. (Hub.Items.FilterMode == "ALL" and "COLLECT ALL" or "SPECIFIC ONLY")
+	btnItemMode.BackgroundColor3 = (Hub.Items.FilterMode == "ALL") and T.AccentSoft or T.Warning
+	Hub.Items.RefreshUI()
+end)
+
+btnAllItemESP.MouseButton1Click:Connect(function()
+	Hub.Items.AllEspOn = not Hub.Items.AllEspOn
+	btnAllItemESP.Text = Hub.Items.AllEspOn and "ESP: ALL ON" or "ESP: ALL OFF"
+	btnAllItemESP.BackgroundColor3 = Hub.Items.AllEspOn and T.Accent or T.BgCard
+	btnAllItemESP.TextColor3 = Hub.Items.AllEspOn and Color3.new(1, 1, 1) or T.TextSub
+	for _, entry in ipairs(getMapItems()) do
+		Hub.Items.EspTypes[entry.name] = Hub.Items.AllEspOn
+	end
+	Hub.Items.RefreshUI()
+end)
+
+Hub.SafeSpawn("ItemsRefreshLoop", function()
+	while Hub.Alive do
+		Hub.Items.RefreshUI()
+		task.wait(1)
+	end
+end)
+-- ============================================================================
+-- MASTER DEV HUB v2.0 | PART 5A: LOBBY_AUTO_DIGGER
+-- ============================================================================
+local lobbyScroll = Hub.TabScrolls.LOBBY
+Hub.Lobby = {
+	AutoDigOn = false,
+	AutoCatOn = false,
+}
+
+local lobbyStatusCard = Instance.new("Frame", lobbyScroll)
+lobbyStatusCard.Size = UDim2.new(1, 0, 0, 26)
+lobbyStatusCard.BackgroundColor3 = T.BgCard
+Hub.StyleCard(lobbyStatusCard, 6, T.Border)
+
+local lobbyStatusLbl = Instance.new("TextLabel", lobbyStatusCard)
+lobbyStatusLbl.Size = UDim2.new(1, -16, 1, 0)
+lobbyStatusLbl.Position = UDim2.new(0, 8, 0, 0)
+lobbyStatusLbl.BackgroundTransparency = 1
+lobbyStatusLbl.Text = "Lobby Lock: IDLE | Available Digs: " .. tostring(player:GetAttribute("Digs") or 0)
+lobbyStatusLbl.TextColor3 = T.TextMain
+lobbyStatusLbl.Font = Enum.Font.GothamMedium
+lobbyStatusLbl.TextSize = 11
+lobbyStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local lRow1 = Instance.new("Frame", lobbyScroll)
+lRow1.Size = UDim2.new(1, 0, 0, 28)
+lRow1.BackgroundTransparency = 1
+
+local btnAutoDig = Hub.MakeButton(lRow1, "[P] Memory Auto-Dig: OFF", T.BgCard, T.TextMain)
+btnAutoDig.Size = UDim2.new(0.5, -3, 1, 0)
+btnAutoDig.TextSize = 10
+
+local btnAutoCat = Hub.MakeButton(lRow1, "[K] Cat Quest Cycle: OFF", T.BgCard, T.TextMain)
+btnAutoCat.Size = UDim2.new(0.5, -3, 1, 0)
+btnAutoCat.Position = UDim2.new(0.5, 6, 0, 0)
+btnAutoCat.TextSize = 10
+
+local btnSyncBoth = Hub.MakeButton(lobbyScroll, "START BOTH (NON-CLASHING TURN-TAKING)", T.AccentSoft, T.TextMain)
+btnSyncBoth.Size = UDim2.new(1, 0, 0, 26)
+btnSyncBoth.TextSize = 10
+
+Hub.CreateNumberControl(lobbyScroll, "Dig Animation Delay (sec)", "DigDelay", 0.2, 5.0)
+
+-- Auto-Digger State & Loot Tracker
+local columnHeights = {}
+local isPitCalibrated = false
+local isRecentlyDigging = false
+local sessionLoot = {}
+local lastKnownMoney = player:GetAttribute("Money") or 0
+
+local function stripRichText(str)
+	return (str:gsub("<[^>]+>", ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function recordDigLoot(rawName, amount)
+	if not (Hub.Lobby.AutoDigOn or isRecentlyDigging) then return end
+	local clean = stripRichText(tostring(rawName))
+	if clean == "" then return end
+	amount = amount or 1
+	sessionLoot[clean] = (sessionLoot[clean] or 0) + amount
+	Hub.Log("DETAILED", "AutoDig", string.format("Loot: +%d %s", amount, clean))
+end
+
+local function printDigSummary()
+	local parts = {}
+	for name, total in pairs(sessionLoot) do
+		table.insert(parts, string.format("%s (x%d)", name, total))
+	end
+	if #parts > 0 then
+		Hub.Log("BASIC", "AutoDig", "Session Summary -> " .. table.concat(parts, ", "))
+	else
+		Hub.Log("BASIC", "AutoDig", "Session Summary -> No drops this batch.")
+	end
+	table.clear(sessionLoot)
+end
+
+Hub.AddConn(TextChatService.MessageReceived:Connect(function(msg)
+	if not Hub.Alive or not (Hub.Lobby.AutoDigOn or isRecentlyDigging) then return end
+	if not msg.TextSource then
+		local txt = stripRichText(msg.Text or "")
+		if txt ~= "" and (string.find(txt, player.Name) or string.find(txt, player.DisplayName)) then
+			recordDigLoot(txt, 1)
+		end
+	end
+end))
+
+Hub.AddConn(player:GetAttributeChangedSignal("Money"):Connect(function()
+	local cur = player:GetAttribute("Money") or 0
+	local diff = cur - lastKnownMoney
+	lastKnownMoney = cur
+	if diff > 0 and (Hub.Lobby.AutoDigOn or isRecentlyDigging) then
+		recordDigLoot("Money ($)", diff)
+	end
+end))
+
+local function ensureShovelEquipped()
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not (char and hum) then return false end
+	if char:FindFirstChild("Shovel") then return true end
+
+	local bagTool = player.Backpack:FindFirstChild("Shovel")
+	if bagTool then
+		hum:EquipTool(bagTool)
+		task.wait(0.25)
+		return true
+	end
+
+	local lobby = Workspace:FindFirstChild("LobbyLayout")
+	local borders = lobby and lobby:FindFirstChild("Borders")
+	local giver = borders and borders:FindFirstChild("ShovelGiver")
+	local prompt = giver and giver:FindFirstChildOfClass("ProximityPrompt")
+	if giver and prompt then
+		Hub.Log("DETAILED", "AutoDig", "Grabbing Shovel from ShovelGiver...")
+		local oldCF = char:GetPivot()
+		local oldCamCF = camera.CFrame
+		camera.CameraType = Enum.CameraType.Scriptable
+
+		local standPos = giver.Position + Vector3.new(0, 3, 4.5)
+		Hub.SafeTeleport(char, CFrame.new(standPos, giver.Position))
+		camera.CFrame = CFrame.lookAt(standPos + Vector3.new(0, 2, 0), giver.Position)
+		task.wait(0.2)
+
+		prompt:InputHoldBegin()
+		if prompt.HoldDuration > 0 then task.wait(prompt.HoldDuration + 0.1) end
+		prompt:InputHoldEnd()
+		task.wait(0.35)
+
+		Hub.SafeTeleport(char, oldCF)
+		Hub.RestoreCamera(oldCamCF)
+
+		local newTool = player.Backpack:FindFirstChild("Shovel") or char:FindFirstChild("Shovel")
+		if newTool then
+			hum:EquipTool(newTool)
+			task.wait(0.25)
+			return true
+		end
+	end
+	return false
+end
+
+local function runAutoDigLoop()
+	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+	local digRemote = remotes and remotes:FindFirstChild("DigSand")
+	if not digRemote then
+		Hub.Log("ERROR", "AutoDig", "ReplicatedStorage.Remotes.DigSand not found!")
+		return
+	end
+
+	while Hub.Alive and Hub.Lobby.AutoDigOn do
+		local digs = player:GetAttribute("Digs") or 0
+		lobbyStatusLbl.Text = string.format("Lobby Lock: %s | Digs: %d", tostring(Hub.LobbyLock or "IDLE"), digs)
+
+		if digs <= 0 then
+			task.wait(2)
+			continue
+		end
+
+		-- Wait respectfully if Cat Quest Cycle currently holds the LobbyLock
+		if Hub.LobbyLock ~= nil and Hub.LobbyLock ~= "DIG" then
+			Hub.Log("DEBUG", "AutoDig", "Waiting for Cat Quest cycle to finish before digging...")
+			task.wait(1)
+			continue
+		end
+
+		Hub.LobbyLock = "DIG"
+		isRecentlyDigging = true
+
+		if ensureShovelEquipped() then
+			if not isPitCalibrated then
+				Hub.Log("DETAILED", "AutoDig", "Calibrating pit surface depth at (-4, -4)...")
+				for y = 16, 1, -1 do
+					if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
+					local before = player:GetAttribute("Digs") or 0
+					digRemote:FireServer({X = -4, Y = y, Z = -4})
+					task.wait(0.24)
+					if (player:GetAttribute("Digs") or 0) < before then
+						local baseStart = math.min(16, y + 2)
+						for x = -4, 5 do
+							for z = -4, 4 do columnHeights[x .. "," .. z] = baseStart end
+						end
+						columnHeights["-4,-4"] = y - 1
+						isPitCalibrated = true
+						Hub.Log("DETAILED", "AutoDig", "Calibrated surface at Y=" .. y)
+						task.wait(Hub.Config.DigDelay)
+						break
+					end
+				end
+				isPitCalibrated = true
+			end
+
+			local dugAny = false
+			for x = -4, 5 do
+				if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
+				for z = -4, 4 do
+					if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
+					local key = x .. "," .. z
+					local startY = columnHeights[key] or 16
+					for y = startY, 1, -1 do
+						if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
+						local before = player:GetAttribute("Digs") or 0
+						digRemote:FireServer({X = x, Y = y, Z = z})
+						task.wait(0.24)
+						local after = player:GetAttribute("Digs") or 0
+						if after < before then
+							dugAny = true
+							columnHeights[key] = y - 1
+							Hub.Log("DETAILED", "AutoDig", string.format("Dug (%d,%d,%d) | Digs left: %d", x, y, z, after))
+							task.wait(Hub.Config.DigDelay)
+							break
+						else
+							columnHeights[key] = y - 1
+						end
+					end
+				end
+			end
+
+			if (player:GetAttribute("Digs") or 0) <= 0 then
+				task.wait(1.2)
+				printDigSummary()
+				Hub.Log("BASIC", "AutoDig", "All digs spent! Waiting for 3m recharge...")
+			elseif not dugAny then
+				isPitCalibrated = false
+				table.clear(columnHeights)
+			end
+		end
+
+		isRecentlyDigging = false
+		if Hub.LobbyLock == "DIG" then Hub.LobbyLock = nil end
+		task.wait(1)
+	end
+
+	if Hub.LobbyLock == "DIG" then Hub.LobbyLock = nil end
+end
+
+function Hub.Lobby.ToggleAutoDig()
+	Hub.Lobby.AutoDigOn = not Hub.Lobby.AutoDigOn
+	btnAutoDig.Text = "[P] Memory Auto-Dig: " .. (Hub.Lobby.AutoDigOn and "ON" or "OFF")
+	btnAutoDig.BackgroundColor3 = Hub.Lobby.AutoDigOn and T.Success or T.BgCard
+	Hub.Log("BASIC", "LOBBY", "Memory Auto-Dig: " .. (Hub.Lobby.AutoDigOn and "ON" or "OFF"))
+	if Hub.Lobby.AutoDigOn then
+		lastKnownMoney = player:GetAttribute("Money") or 0
+		table.clear(sessionLoot)
+		Hub.SafeSpawn("AutoDig", runAutoDigLoop)
+	else
+		printDigSummary()
+	end
+end
+btnAutoDig.MouseButton1Click:Connect(Hub.Lobby.ToggleAutoDig)
+-- ============================================================================
+-- MASTER DEV HUB v2.0 | PART 5B: LOBBY_CAT_QUEST_CYCLE
+-- ============================================================================
+local COUNTER_STAND_POS = Vector3.new(98.7, 35.5, 62.5)
+local CAT_COOLDOWN_SEC = 605
+local nextCatReadyTime = 0
+
+local function clickGuiBtn(btn)
+	if not (btn and btn.Visible) then return false end
+	if firesignal then
+		pcall(function() firesignal(btn.MouseButton1Click) end)
+		pcall(function() firesignal(btn.Activated) end)
+	end
+	local pos = btn.AbsolutePosition + (btn.AbsoluteSize / 2)
+	VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+	task.wait(0.06)
+	VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+	return true
+end
+
+local function closeCatDialog()
+	local newGui = playerGui:FindFirstChild("NewGuiV2")
+	local dialog = newGui and newGui:FindFirstChild("DialogFrame")
+	if dialog then dialog.Visible = false end
+	Hub.UnfreezeCharacter(player.Character)
+end
+
+Hub.AddConn(TextChatService.MessageReceived:Connect(function(msg)
+	if not Hub.Alive or not Hub.Lobby.AutoCatOn then return end
+	if not msg.TextSource then
+		local txt = (msg.Text or ""):lower()
+		if string.find(txt, "kitty") or string.find(txt, "reward") then
+			Hub.Log("BASIC", "CatCycle", "Reward confirmed: " .. (msg.Text:gsub("<[^>]+>", "")))
+		end
+	end
+end))
+
+local function interactWithCatDummy(mode)
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local npcs = Workspace:FindFirstChild("NPCs")
+	local catDummy = npcs and npcs:FindFirstChild("Cat Dummy")
+	local head = catDummy and catDummy:FindFirstChild("Head")
+	local prompt = head and (head:FindFirstChild("DialogPrompt") or head:FindFirstChildOfClass("ProximityPrompt"))
+
+	if not (root and head and prompt) then
+		Hub.Log("ERROR", "CatCycle", "Workspace.NPCs['Cat Dummy'].Head.DialogPrompt not found!")
+		return "ERROR"
+	end
+
+	closeCatDialog()
+	task.wait(0.2)
+	prompt.Enabled = true
+	prompt.RequiresLineOfSight = false
+
+	camera.CameraType = Enum.CameraType.Scriptable
+	Hub.SafeTeleport(char, CFrame.new(COUNTER_STAND_POS, head.Position))
+	camera.CFrame = CFrame.lookAt(COUNTER_STAND_POS + Vector3.new(0, 1.8, 0), head.Position)
+	task.wait(0.45)
+
+	prompt.Enabled = true
+	prompt:InputHoldBegin()
+	if prompt.HoldDuration > 0 then task.wait(prompt.HoldDuration + 0.05) end
+	prompt:InputHoldEnd()
+
+	local newGui = playerGui:FindFirstChild("NewGuiV2")
+	local dialog = newGui and newGui:FindFirstChild("DialogFrame")
+	local pathHolder = dialog and dialog:FindFirstChild("PathHolder")
+
+	local t = 0
+	while Hub.Alive and Hub.Lobby.AutoCatOn and t < 3.5 do
+		if dialog and dialog.Visible and pathHolder then
+			for _, child in ipairs(pathHolder:GetChildren()) do
+				if child:IsA("TextButton") and child.Visible and child.Text ~= "" then
+					task.wait(0.35)
+					local txt = child.Text:lower()
+					if mode == "ACCEPT" and string.find(txt, "drink") then
+						Hub.Log("DETAILED", "CatCycle", "Accepting quest: " .. child.Text)
+						clickGuiBtn(child)
+						task.wait(1.0)
+						closeCatDialog()
+						prompt.Enabled = true
+						return "ACCEPTED"
+					else
+						clickGuiBtn(child)
+						task.wait(1.0)
+						closeCatDialog()
+						prompt.Enabled = true
+						return "DONE"
+					end
+				end
+			end
+			if mode == "TURNIN" and t > 1.8 then
+				task.wait(0.8)
+				closeCatDialog()
+				prompt.Enabled = true
+				return "TURNED_IN"
+			end
+		end
+		task.wait(0.1)
+		t += 0.1
+	end
+
+	closeCatDialog()
+	prompt.Enabled = true
+	return "TIMEOUT"
+end
+
+local function getActiveCats(originPos, collectedSpots)
+	local folder = Workspace:FindFirstChild("KittieSpawns")
+	if not folder then return {} end
+	local cats = {}
+	for _, spot in ipairs(folder:GetChildren()) do
+		if not collectedSpots[spot] then
+			local prompt = spot:FindFirstChildWhichIsA("ProximityPrompt", true)
+			if prompt and prompt.Enabled and prompt.ActionText == "RETRIEVE" then
+				local part = (prompt.Parent and prompt.Parent:IsA("BasePart")) and prompt.Parent or spot
+				if part and part:IsA("BasePart") then
+					table.insert(cats, {
+						spot = spot,
+						part = part,
+						prompt = prompt,
+						dist = (part.Position - originPos).Magnitude,
+					})
+				end
+			end
+		end
+	end
+	table.sort(cats, function(a, b) return a.dist < b.dist end)
+	return cats
+end
+
+local function runCatCycleLoop()
+	while Hub.Alive and Hub.Lobby.AutoCatOn do
+		local char = player.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if not root then task.wait(1) continue end
+
+		local collectedSpots = {}
+		local activeCats = getActiveCats(root.Position, collectedSpots)
+
+		-- Wait out persistent cooldown before acquiring LobbyLock
+		if #activeCats == 0 then
+			local remaining = math.ceil(nextCatReadyTime - os.clock())
+			if remaining > 0 then
+				local lastMin = -1
+				while Hub.Alive and Hub.Lobby.AutoCatOn and os.clock() < nextCatReadyTime do
+					local secs = math.ceil(nextCatReadyTime - os.clock())
+					local mins = math.ceil(secs / 60)
+					if mins ~= lastMin then
+						lastMin = mins
+						Hub.Log("DETAILED", "CatCycle", string.format("Cooldown: %dm left (%ds)...", mins, secs))
+					end
+					task.wait(1)
+				end
+				if not (Hub.Alive and Hub.Lobby.AutoCatOn) then break end
+			end
+		end
+
+		-- Wait respectfully if Auto-Dig currently holds the LobbyLock
+		if Hub.LobbyLock ~= nil and Hub.LobbyLock ~= "CATS" then
+			Hub.Log("DEBUG", "CatCycle", "Waiting for Auto-Dig batch to finish before cat run...")
+			task.wait(1)
+			continue
+		end
+
+		Hub.LobbyLock = "CATS"
+		lobbyStatusLbl.Text = string.format("Lobby Lock: CATS | Digs: %d", player:GetAttribute("Digs") or 0)
+
+		local startCF = root.CFrame
+		local startCamCF = camera.CFrame
+
+		activeCats = getActiveCats(root.Position, collectedSpots)
+		if #activeCats == 0 then
+			Hub.Log("DETAILED", "CatCycle", "Talking to Cat Dummy at counter...")
+			interactWithCatDummy("ACCEPT")
+			task.wait(0.6)
+			activeCats = getActiveCats(root.Position, collectedSpots)
+
+			if #activeCats == 0 then
+				nextCatReadyTime = os.clock() + CAT_COOLDOWN_SEC
+				Hub.UnfreezeCharacter(char)
+				task.wait(0.15)
+				Hub.SafeTeleport(char, startCF)
+				Hub.RestoreCamera(startCamCF)
+				Hub.Log("BASIC", "CatCycle", "Quest on 10m cooldown. Timer saved.")
+				if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
+				continue
+			end
+		end
+
+		Hub.Log("BASIC", "CatCycle", string.format("Found %d cats! Retrieving...", #activeCats))
+		camera.CameraType = Enum.CameraType.Scriptable
+		local retrieved = 0
+
+		while Hub.Alive and Hub.Lobby.AutoCatOn and retrieved < 5 do
+			char = player.Character
+			root = char and char:FindFirstChild("HumanoidRootPart")
+			if not root then break end
+
+			local cats = getActiveCats(root.Position, collectedSpots)
+			local target = table.remove(cats, 1)
+			if not target then break end
+
+			local standPos = target.part.Position + Vector3.new(0, 3.5, 0)
+			Hub.SafeTeleport(char, CFrame.new(standPos))
+			camera.CFrame = CFrame.lookAt(standPos + Vector3.new(0, 2, 0.05), target.part.Position)
+			task.wait(0.15)
+
+			target.prompt:InputHoldBegin()
+			if target.prompt.HoldDuration > 0 then task.wait(target.prompt.HoldDuration + 0.05) end
+			target.prompt:InputHoldEnd()
+
+			collectedSpots[target.spot] = true
+			retrieved += 1
+			Hub.Log("DETAILED", "CatCycle", string.format("Collected cat %d/5", retrieved))
+			task.wait(0.3)
+		end
+
+		if Hub.Alive and Hub.Lobby.AutoCatOn and retrieved > 0 then
+			Hub.Log("DETAILED", "CatCycle", "Turning in 5/5 cats to Cat Dummy...")
+			interactWithCatDummy("TURNIN")
+			nextCatReadyTime = os.clock() + CAT_COOLDOWN_SEC
+			task.wait(0.6)
+		end
+
+		Hub.UnfreezeCharacter(char)
+		task.wait(0.2)
+		Hub.SafeTeleport(char, startCF)
+		Hub.RestoreCamera(startCamCF)
+		Hub.Log("BASIC", "CatCycle", "Returned to start! Cooldown timer saved (10m).")
+
+		if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
+		lobbyStatusLbl.Text = string.format("Lobby Lock: IDLE | Digs: %d", player:GetAttribute("Digs") or 0)
+	end
+
+	if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
+end
+
+function Hub.Lobby.ToggleAutoCat()
+	Hub.Lobby.AutoCatOn = not Hub.Lobby.AutoCatOn
+	btnAutoCat.Text = "[K] Cat Quest Cycle: " .. (Hub.Lobby.AutoCatOn and "ON" or "OFF")
+	btnAutoCat.BackgroundColor3 = Hub.Lobby.AutoCatOn and T.Success or T.BgCard
+	Hub.Log("BASIC", "LOBBY", "Cat Quest Cycle: " .. (Hub.Lobby.AutoCatOn and "ON" or "OFF"))
+	if Hub.Lobby.AutoCatOn then
+		Hub.SafeSpawn("CatCycle", runCatCycleLoop)
+	else
+		closeCatDialog()
+		Hub.RestoreCamera(nil)
+	end
+end
+btnAutoCat.MouseButton1Click:Connect(Hub.Lobby.ToggleAutoCat)
+
+btnSyncBoth.MouseButton1Click:Connect(function()
+	local targetState = not (Hub.Lobby.AutoDigOn and Hub.Lobby.AutoCatOn)
+	if Hub.Lobby.AutoDigOn ~= targetState then Hub.Lobby.ToggleAutoDig() end
+	if Hub.Lobby.AutoCatOn ~= targetState then Hub.Lobby.ToggleAutoCat() end
+	btnSyncBoth.Text = targetState and "STOP BOTH LOBBY AUTOMATIONS" or "START BOTH (NON-CLASHING TURN-TAKING)"
+	btnSyncBoth.BackgroundColor3 = targetState and T.Danger or T.AccentSoft
+end)
+-- ============================================================================
+-- MASTER DEV HUB v2.0 | PART 6: MODULE_BOOSTERS_AND_FX
+-- ============================================================================
+local boostScroll = Hub.TabScrolls.BOOST
+Hub.Boost = {
+	SpeedOn = false,
+	InfStamOn = false,
+	InfBatOn = false,
+	ZeroFearOn = false,
+	ClearVisOn = false,
+	EscGuardOn = true,
+}
+
+-- Editable WalkSpeed & StaminaRegen with Per-Stat [RST]
+Hub.CreateNumberControl(boostScroll, "Custom WalkSpeed (Default: 16)", "WalkSpeed", 16, 150)
+Hub.CreateNumberControl(boostScroll, "Custom Stamina Regen (Default: 1)", "StaminaRegen", 1, 100)
+
+-- 2x3 Toggle Grid for Client Boosters & Esc Guard
+local bGrid = Instance.new("Frame", boostScroll)
+bGrid.Size = UDim2.new(1, 0, 0, 96)
+bGrid.BackgroundTransparency = 1
+
+local bGridLayout = Instance.new("UIGridLayout", bGrid)
+bGridLayout.CellSize = UDim2.new(0.5, -4, 0, 28)
+bGridLayout.CellPadding = UDim2.new(0, 6, 0, 6)
+
+local btnSpdToggle = Hub.MakeButton(bGrid, "[I] Speed Boost: OFF", T.BgCard, T.TextMain)
+local btnStamToggle = Hub.MakeButton(bGrid, "[O] Inf Stamina: OFF", T.BgCard, T.TextMain)
+local btnBatToggle = Hub.MakeButton(bGrid, "[O] Inf Battery: OFF", T.BgCard, T.TextMain)
+local btnFearToggle = Hub.MakeButton(bGrid, "[O] Zero Fear: OFF", T.BgCard, T.TextMain)
+local btnVisToggle = Hub.MakeButton(bGrid, "[J] Clear Vision: OFF", T.BgCard, T.TextMain)
+local btnEscToggle = Hub.MakeButton(bGrid, "Esc Inv Guard: ON", T.Success, Color3.new(1, 1, 1))
+
+-- Live Active Status Effects Viewer Card (Reads character.Head.StatusBar.Holder)
+local fxCard = Instance.new("Frame", boostScroll)
+fxCard.Size = UDim2.new(1, 0, 0, 84)
+fxCard.BackgroundColor3 = T.BgInput
+Hub.StyleCard(fxCard, 7, T.Border)
+
+local fxTitle = Instance.new("TextLabel", fxCard)
+fxTitle.Size = UDim2.new(1, -14, 0, 20)
+fxTitle.Position = UDim2.new(0, 8, 0, 2)
+fxTitle.BackgroundTransparency = 1
+fxTitle.Text = "ACTIVE STATUS EFFECTS (0)"
+fxTitle.TextColor3 = T.Warning
+fxTitle.Font = Enum.Font.GothamBold
+fxTitle.TextSize = 10
+fxTitle.TextXAlignment = Enum.TextXAlignment.Left
+
+local fxBody = Instance.new("TextLabel", fxCard)
+fxBody.Size = UDim2.new(1, -16, 1, -24)
+fxBody.Position = UDim2.new(0, 8, 0, 22)
+fxBody.BackgroundTransparency = 1
+fxBody.Text = "None active"
+fxBody.TextColor3 = T.TextSub
+fxBody.Font = Enum.Font.Code
+fxBody.TextSize = 10
+fxBody.TextWrapped = true
+fxBody.TextXAlignment = Enum.TextXAlignment.Left
+fxBody.TextYAlignment = Enum.TextYAlignment.Top
+
+local function syncBoostButtons()
+	btnSpdToggle.Text = "[I] Speed Boost: " .. (Hub.Boost.SpeedOn and "ON" or "OFF")
+	btnSpdToggle.BackgroundColor3 = Hub.Boost.SpeedOn and T.Success or T.BgCard
+
+	btnStamToggle.Text = "[O] Inf Stamina: " .. (Hub.Boost.InfStamOn and "ON" or "OFF")
+	btnStamToggle.BackgroundColor3 = Hub.Boost.InfStamOn and T.Success or T.BgCard
+
+	btnBatToggle.Text = "[O] Inf Battery: " .. (Hub.Boost.InfBatOn and "ON" or "OFF")
+	btnBatToggle.BackgroundColor3 = Hub.Boost.InfBatOn and T.Success or T.BgCard
+
+	btnFearToggle.Text = "[O] Zero Fear: " .. (Hub.Boost.ZeroFearOn and "ON" or "OFF")
+	btnFearToggle.BackgroundColor3 = Hub.Boost.ZeroFearOn and T.Success or T.BgCard
+
+	btnVisToggle.Text = "[J] Clear Vision: " .. (Hub.Boost.ClearVisOn and "ON" or "OFF")
+	btnVisToggle.BackgroundColor3 = Hub.Boost.ClearVisOn and T.Success or T.BgCard
+
+	btnEscToggle.Text = "Esc Inv Guard: " .. (Hub.Boost.EscGuardOn and "ON" or "OFF")
+	btnEscToggle.BackgroundColor3 = Hub.Boost.EscGuardOn and T.Success or T.BgCard
+end
+
+local function restoreBoostDefaults()
+	local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+	if hum then hum.WalkSpeed = player:GetAttribute("WalkSpeed") or Hub.Defaults.WalkSpeed end
+	player:SetAttribute("StaminaRegen", Hub.Defaults.StaminaRegen)
+	player:SetAttribute("VisionEffective", 1)
+end
+
+function Hub.Boost.ToggleSpeed()
+	Hub.Boost.SpeedOn = not Hub.Boost.SpeedOn
+	if not Hub.Boost.SpeedOn then
+		local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+		if hum then hum.WalkSpeed = player:GetAttribute("WalkSpeed") or Hub.Defaults.WalkSpeed end
+	end
+	syncBoostButtons()
+	Hub.Log("DETAILED", "BOOST", "Speed Boost: " .. (Hub.Boost.SpeedOn and "ON (" .. Hub.Config.WalkSpeed .. ")" or "OFF"))
+end
+
+function Hub.Boost.ToggleVitals()
+	local nextVal = not (Hub.Boost.InfStamOn and Hub.Boost.InfBatOn and Hub.Boost.ZeroFearOn)
+	Hub.Boost.InfStamOn = nextVal
+	Hub.Boost.InfBatOn = nextVal
+	Hub.Boost.ZeroFearOn = nextVal
+	if not nextVal then player:SetAttribute("StaminaRegen", Hub.Defaults.StaminaRegen) end
+	syncBoostButtons()
+	Hub.Log("DETAILED", "BOOST", "Vital Locks (Stamina/Battery/Fear): " .. (nextVal and "ON" or "OFF"))
+end
+
+function Hub.Boost.ToggleVision()
+	Hub.Boost.ClearVisOn = not Hub.Boost.ClearVisOn
+	if not Hub.Boost.ClearVisOn then player:SetAttribute("VisionEffective", 1) end
+	syncBoostButtons()
+	Hub.Log("DETAILED", "BOOST", "Clear Vision (No-Fog): " .. (Hub.Boost.ClearVisOn and "ON" or "OFF"))
+end
+
+btnSpdToggle.MouseButton1Click:Connect(Hub.Boost.ToggleSpeed)
+btnStamToggle.MouseButton1Click:Connect(function()
+	Hub.Boost.InfStamOn = not Hub.Boost.InfStamOn
+	if not Hub.Boost.InfStamOn then player:SetAttribute("StaminaRegen", Hub.Defaults.StaminaRegen) end
+	syncBoostButtons()
+end)
+btnBatToggle.MouseButton1Click:Connect(function()
+	Hub.Boost.InfBatOn = not Hub.Boost.InfBatOn
+	syncBoostButtons()
+end)
+btnFearToggle.MouseButton1Click:Connect(function()
+	Hub.Boost.ZeroFearOn = not Hub.Boost.ZeroFearOn
+	syncBoostButtons()
+end)
+btnVisToggle.MouseButton1Click:Connect(Hub.Boost.ToggleVision)
+btnEscToggle.MouseButton1Click:Connect(function()
+	Hub.Boost.EscGuardOn = not Hub.Boost.EscGuardOn
+	syncBoostButtons()
+end)
+
+table.insert(Hub.ResetCallbacks, function()
+	Hub.Boost.SpeedOn = false
+	Hub.Boost.InfStamOn = false
+	Hub.Boost.InfBatOn = false
+	Hub.Boost.ZeroFearOn = false
+	Hub.Boost.ClearVisOn = false
+	restoreBoostDefaults()
+	syncBoostButtons()
+end)
+table.insert(Hub.CleanupCallbacks, restoreBoostDefaults)
+
+local fxTick = 0
+Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
+	if not Hub.Alive then return end
+
+	if Hub.Boost.SpeedOn then
+		local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+		if hum then hum.WalkSpeed = Hub.Config.WalkSpeed end
+	end
+	if Hub.Boost.InfStamOn then
+		local maxStam = player:GetAttribute("MaxStamina") or 100
+		if player:GetAttribute("Stamina") ~= maxStam then player:SetAttribute("Stamina", maxStam) end
+		if player:GetAttribute("StaminaRegen") ~= Hub.Config.StaminaRegen then
+			player:SetAttribute("StaminaRegen", Hub.Config.StaminaRegen)
+		end
+	end
+	if Hub.Boost.InfBatOn then
+		local maxBat = player:GetAttribute("MaxBattery") or 115
+		if player:GetAttribute("Battery") ~= maxBat then player:SetAttribute("Battery", maxBat) end
+	end
+	if Hub.Boost.ZeroFearOn then
+		if player:GetAttribute("Fear") ~= 0 then player:SetAttribute("Fear", 0) end
+	end
+	if Hub.Boost.ClearVisOn then
+		if player:GetAttribute("FogEnd") ~= 10000 then player:SetAttribute("FogEnd", 10000) end
+		if player:GetAttribute("VisionEffective") ~= 2 then player:SetAttribute("VisionEffective", 2) end
+		Lighting.FogEnd = 10000
+		for _, fx in ipairs(Lighting:GetChildren()) do
+			if fx:IsA("BlurEffect") or fx:IsA("ColorCorrectionEffect") then
+				fx.Enabled = false
+			end
+		end
+	end
+
+	fxTick += dt
+	if fxTick < 0.25 then return end
+	fxTick = 0
+
+	local char = player.Character
+	local head = char and char:FindFirstChild("Head")
+	local statusBar = head and head:FindFirstChild("StatusBar")
+	local holder = statusBar and statusBar:FindFirstChild("Holder")
+	if not holder then
+		fxTitle.Text = "ACTIVE STATUS EFFECTS (0)"
+		fxBody.Text = "None active"
+		return
+	end
+
+	local lines = {}
+	for _, child in ipairs(holder:GetChildren()) do
+		if child:IsA("GuiObject") and child.Visible then
+			local lbl = child:FindFirstChild("Label")
+			local detail = (lbl and lbl:IsA("TextLabel") and lbl.Text ~= "") and (" (" .. lbl.Text .. ")") or ""
+			table.insert(lines, "• " .. child.Name .. detail)
+		end
+	end
+	fxTitle.Text = string.format("ACTIVE STATUS EFFECTS (%d)", #lines)
+	fxBody.Text = (#lines > 0) and table.concat(lines, "\n") or "None active"
+end))
+-- ============================================================================
+-- MASTER DEV HUB v2.0 | PART 7 OF 7: MODULE_GUIDE_AND_KEYBINDS
+-- ============================================================================
+local guideScroll = Hub.TabScrolls.GUIDE
+
+local guideSections = {
+	{
+		title = "1. WINDOW, POP-OUTS & RESET CONTROLS",
+		body = "• [RightShift]: Hide or show the main Master Hub window.\n"
+			.. "• [POP OUT / DOCK]: Click POP OUT inside any tab or the Live Console to detach it into its own movable floating window.\n"
+			.. "• [RESET ALL] & [RST]: Type exact numbers into any box and press Enter. Click [RST] beside a box to restore that stat, or [RESET ALL] in the header to revert every modifier.\n"
+			.. "• [SHUTDOWN] or [=]: Completely stops all loops, destroys ESP highlights, restores camera/stats, and unloads the hub.",
+	},
+	{
+		title = "2. ROUND TAB — ENTITIES & OBJECTIVES",
+		body = "• [X] Entity ESP: Cycles OFF -> HIGHLIGHT -> NAME -> BOTH using each entity's live Tint color.\n"
+			.. "• [C] Repulsion Shield: Pushes entities outside your Safe Radius (default 20 studs) and adds a cyan glow.\n"
+			.. "• [V] Button ESP: Highlights unpressed round buttons in green.\n"
+			.. "• [B] Safe Auto-Buttons: Checks Line-of-Sight before teleporting to press buttons and returns safely.\n"
+			.. "• [U] Live Entity Radar: Shows live distance, IN SIGHT (ALERT!), IN SIGHT (FAR), or HIDDEN status.",
+	},
+	{
+		title = "3. ITEMS TAB — SAFE COLLECTOR & CATEGORY ESP",
+		body = "• [L] Start Safe Grab: Collects uncollected map items while avoiding entities within your Safe Radius.\n"
+			.. "• Category Rows: Click the left button ([✓] Item) to filter specific items, or click [ESP] on the right for color-coded 3D Highlights per item category.",
+	},
+	{
+		title = "4. LOBBY TAB — NON-CLASHING AUTO-FARM CYCLES",
+		body = "• [P] Memory Auto-Dig: Equips/grabs Shovel, calibrates pit depth (X: -4..5, Z: -4..4, Y: 16..1), remembers column heights, and logs a grouped loot summary.\n"
+			.. "• [K] Cat Quest Cycle: Accepts quest from Cat Dummy at counter, retrieves 5 cats, turns in, restores avatar/camera, and counts down the 10-minute cooldown.\n"
+			.. "• Turn-Taking Lock: Both farms share Hub.LobbyLock so they wait politely instead of interrupting each other.",
+	},
+	{
+		title = "5. BOOST / FX TAB & LIVE CONSOLE",
+		body = "• [I] Speed Boost | [O] Inf Stamina, Battery & Zero Fear | [J] Clear Vision (removes fog & blur effects).\n"
+			.. "• Active Status Effects: Displays live buffs/debuffs from Head.StatusBar.Holder.\n"
+			.. "• Live Console: Switch LOG: BASIC / DETAILED / DEBUG anytime. Red [ERROR] lines catch script issues automatically.",
+	},
+}
+
+for _, sec in ipairs(guideSections) do
+	local card = Instance.new("Frame", guideScroll)
+	card.Size = UDim2.new(1, 0, 0, 0)
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.BackgroundColor3 = T.BgCard
+	Hub.StyleCard(card, 7, T.Border)
+
+	local pad = Instance.new("UIPadding", card)
+	pad.PaddingTop = UDim.new(0, 6)
+	pad.PaddingBottom = UDim.new(0, 6)
+	pad.PaddingLeft = UDim.new(0, 8)
+	pad.PaddingRight = UDim.new(0, 8)
+
+	local layout = Instance.new("UIListLayout", card)
+	layout.Padding = UDim.new(0, 3)
+
+	local h = Instance.new("TextLabel", card)
+	h.Size = UDim2.new(1, 0, 0, 16)
+	h.BackgroundTransparency = 1
+	h.Text = sec.title
+	h.TextColor3 = T.Accent
+	h.Font = Enum.Font.GothamBold
+	h.TextSize = 10
+	h.TextXAlignment = Enum.TextXAlignment.Left
+
+	local b = Instance.new("TextLabel", card)
+	b.Size = UDim2.new(1, 0, 0, 0)
+	b.AutomaticSize = Enum.AutomaticSize.Y
+	b.BackgroundTransparency = 1
+	b.Text = sec.body
+	b.TextColor3 = T.TextSub
+	b.Font = Enum.Font.Gotham
+	b.TextSize = 10
+	b.TextWrapped = true
+	b.TextXAlignment = Enum.TextXAlignment.Left
+end
+
+-- Unified Non-Overlapping Global Keybind Listener
+Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gp)
+	if not Hub.Alive then return end
+
+	-- Esc Inventory Guard (runs even if Esc is processed by Roblox menu)
+	if input.KeyCode == Enum.KeyCode.Escape and Hub.Boost.EscGuardOn then
+		task.defer(function()
+			local newGui = playerGui:FindFirstChild("NewGuiV2")
+			local inv = newGui and newGui:FindFirstChild("InventoryFrame")
+			if inv then inv.Visible = false end
+		end)
+		return
+	end
+
+	-- Ignore hotkeys while typing in any TextBox or game chat
+	if gp then return end
+	local k = input.KeyCode
+
+	if k == Enum.KeyCode.RightShift then
+		Hub.MainWindow.Visible = not Hub.MainWindow.Visible
+	elseif k == Enum.KeyCode.X then
+		Hub.Round.CycleEntityESP()
+	elseif k == Enum.KeyCode.C then
+		Hub.Round.ToggleShield()
+	elseif k == Enum.KeyCode.V then
+		Hub.Round.ToggleButtonESP()
+	elseif k == Enum.KeyCode.B then
+		Hub.Round.ToggleAutoButtons()
+	elseif k == Enum.KeyCode.U then
+		Hub.Round.ToggleRadar()
+	elseif k == Enum.KeyCode.L then
+		Hub.Items.ToggleCollect()
+	elseif k == Enum.KeyCode.P then
+		Hub.Lobby.ToggleAutoDig()
+	elseif k == Enum.KeyCode.K then
+		Hub.Lobby.ToggleAutoCat()
+	elseif k == Enum.KeyCode.I then
+		Hub.Boost.ToggleSpeed()
+	elseif k == Enum.KeyCode.O then
+		Hub.Boost.ToggleVitals()
+	elseif k == Enum.KeyCode.J then
+		Hub.Boost.ToggleVision()
+	elseif k == Enum.KeyCode.Equals then
+		Hub.Shutdown()
+	end
+end))
+
+Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 loaded! Press [RightShift] to hide/show or check GUIDE tab.")
