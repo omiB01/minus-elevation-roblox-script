@@ -750,44 +750,48 @@ function Hub.Round.ToggleAutoButtons()
 
 			local startCF = root.CFrame
 			local startCamCF = camera.CFrame
+			local visitedSafeCFs = {}
 
-			while Hub.Alive and Hub.Round.AutoButtonsOn do
-				local buttonsFolder = Workspace:FindFirstChild("Buttons") or Workspace
-				local targetPrompt, targetPart = nil, nil
-
-				for _, obj in ipairs(buttonsFolder:GetDescendants()) do
-					if obj:IsA("ProximityPrompt") and obj.Enabled then
-						local p = obj.Parent
-						if p and p:IsA("BasePart") and Hub.IsPositionSafe(p.Position + Vector3.new(0, 3, 0), p) then
-							targetPrompt = obj
-							targetPart = p
-							break
-						end
+			local function getSafeRetreatCF()
+				if startCF and Hub.IsPositionSafe(startCF.Position, nil) then
+					return startCF
+				end
+				for i = #visitedSafeCFs, 1, -1 do
+					if Hub.IsPositionSafe(visitedSafeCFs[i].Position, nil) then
+						return visitedSafeCFs[i]
 					end
 				end
+				return startCF
+			end
 
-				if not targetPrompt then
-					Hub.Log("BASIC", "AutoButtons", "All accessible buttons pressed! Returning to start.")
-					break
+			while Hub.Alive and Hub.Round.AutoButtonsOn do
+				char = player.Character
+				root = char and char:FindFirstChild("HumanoidRootPart")
+				local hum = char and char:FindFirstChildOfClass("Humanoid")
+				if not (root and hum) or hum.Health  0 then
+					local held = 0
+					while held < safeBtn.prompt.HoldDuration + 0.05 and Hub.Alive and Hub.Round.AutoButtonsOn do
+						if not Hub.IsPositionSafe(standPos, safeBtn.part) then
+							safeBtn.prompt:InputHoldEnd()
+							Hub.Log("DETAILED", "AutoButtons", "Entity entered LoS during hold—retreating!")
+							Hub.SafeTeleport(char, getSafeRetreatCF())
+							Hub.RestoreCamera(nil)
+							break
+						end
+						task.wait(0.05)
+						held += 0.05
+					end
 				end
-
-				Hub.Log("DETAILED", "AutoButtons", "Pressing button: " .. targetPart.Name)
-				local standPos = targetPart.Position + Vector3.new(0, 3, 0)
-				camera.CameraType = Enum.CameraType.Scriptable
-				Hub.SafeTeleport(char, CFrame.new(standPos))
-				camera.CFrame = CFrame.lookAt(standPos + Vector3.new(0, 2, 0.05), targetPart.Position)
-				task.wait(0.18)
-
-				targetPrompt:InputHoldBegin()
-				if targetPrompt.HoldDuration > 0 then task.wait(targetPrompt.HoldDuration + 0.05) end
-				targetPrompt:InputHoldEnd()
+				safeBtn.prompt:InputHoldEnd()
 				task.wait(0.3)
 			end
 
 			Hub.Round.AutoButtonsOn = false
 			btnAutoBtn.Text = "[B] Safe Auto-Buttons: OFF"
 			btnAutoBtn.BackgroundColor3 = T.BgCard
-			Hub.SafeTeleport(char, startCF)
+			if root and root.Parent then
+				Hub.SafeTeleport(char, getSafeRetreatCF())
+			end
 			Hub.RestoreCamera(startCamCF)
 		end)
 	end
