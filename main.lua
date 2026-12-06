@@ -764,11 +764,74 @@ function Hub.Round.ToggleAutoButtons()
 				return startCF
 			end
 
-			while Hub.Alive and Hub.Round.AutoButtonsOn do
+						while Hub.Alive and Hub.Round.AutoButtonsOn do
 				char = player.Character
 				root = char and char:FindFirstChild("HumanoidRootPart")
 				local hum = char and char:FindFirstChildOfClass("Humanoid")
-				if not (root and hum) or hum.Health  0 then
+				if not (root and hum) or hum.Health <= 0 then
+					break
+				end
+
+				local buttonsFolder = Workspace:FindFirstChild("Buttons") or Workspace
+				local allButtons = {}
+				for _, obj in ipairs(buttonsFolder:GetDescendants()) do
+					if obj:IsA("ProximityPrompt") and obj.Enabled then
+						local p = obj.Parent
+						if p and p:IsA("BasePart") then
+							table.insert(allButtons, {
+								prompt = obj,
+								part = p,
+								dist = (p.Position - root.Position).Magnitude,
+							})
+						end
+					end
+				end
+
+				if #allButtons == 0 then
+					Hub.Log("BASIC", "AutoButtons", "All buttons pressed! Returning safely.")
+					break
+				end
+
+				table.sort(allButtons, function(a, b)
+					return a.dist < b.dist
+				end)
+
+				local safeBtn = nil
+				for _, entry in ipairs(allButtons) do
+					if Hub.IsPositionSafe(entry.part.Position + Vector3.new(0, 3, 0), entry.part) then
+						safeBtn = entry
+						break
+					end
+				end
+
+				if not safeBtn then
+					Hub.Log("DETAILED", "AutoButtons", "Entity guarding button(s)—retreating to safe spot & waiting...")
+					Hub.SafeTeleport(char, getSafeRetreatCF())
+					Hub.RestoreCamera(nil)
+					task.wait(1.5)
+					continue
+				end
+
+				Hub.Log("DETAILED", "AutoButtons", "Pressing button: " .. safeBtn.part.Name)
+				local standPos = safeBtn.part.Position + Vector3.new(0, 3, 0)
+				local targetCF = CFrame.new(standPos)
+
+				camera.CameraType = Enum.CameraType.Scriptable
+				Hub.SafeTeleport(char, targetCF)
+				camera.CFrame = CFrame.lookAt(standPos + Vector3.new(0, 2, 0.05), safeBtn.part.Position)
+				table.insert(visitedSafeCFs, targetCF)
+				task.wait(0.18)
+
+				if not Hub.IsPositionSafe(standPos, safeBtn.part) then
+					Hub.Log("DETAILED", "AutoButtons", "Entity approached mid-teleport—aborting & retreating!")
+					Hub.SafeTeleport(char, getSafeRetreatCF())
+					Hub.RestoreCamera(nil)
+					task.wait(1.2)
+					continue
+				end
+
+				safeBtn.prompt:InputHoldBegin()
+				if safeBtn.prompt.HoldDuration > 0 then
 					local held = 0
 					while held < safeBtn.prompt.HoldDuration + 0.05 and Hub.Alive and Hub.Round.AutoButtonsOn do
 						if not Hub.IsPositionSafe(standPos, safeBtn.part) then
