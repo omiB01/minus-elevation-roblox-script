@@ -1013,7 +1013,10 @@ local function getMapItems()
 			local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
 			local part = prompt and prompt.Parent
 			if prompt and prompt.Enabled and part and part:IsA("BasePart") then
-				table.insert(found, {model = item, name = item.Name, prompt = prompt, part = part})
+				local act = (prompt.ActionText or ""):lower()
+				if not string.find(act, "cost") and (act == "grab" or act == "collect" or act == "pick up" or act == "take") then
+					table.insert(found, {model = item, name = item.Name, prompt = prompt, part = part})
+				end
 			end
 		end
 	end
