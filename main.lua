@@ -197,7 +197,6 @@ function Hub.SmoothTeleport(char, targetCF, duration)
 	duration = duration or 0.35
 	Hub.UnfreezeCharacter(char)
 	
-	-- Anchor root temporarily during tween to avoid physics interference
 	root.Anchored = true
 	
 	local cfVal = Instance.new("CFrameValue")
@@ -243,7 +242,6 @@ local function untrackDescendant(obj)
 	Hub.Cache.Entities[obj] = nil
 end
 
--- Initial lightweight population & live event hooks
 task.spawn(function()
 	for _, obj in ipairs(Workspace:GetDescendants()) do
 		trackDescendant(obj)
@@ -253,7 +251,6 @@ end)
 Hub.AddConn(Workspace.DescendantAdded:Connect(trackDescendant))
 Hub.AddConn(Workspace.DescendantRemoving:Connect(untrackDescendant))
 
--- Phase 1: Centralized Character & Humanoid State Check
 function Hub.IsCharacterAlive(char)
 	char = char or player.Character
 	if not char or not char.Parent then return false end
@@ -263,7 +260,6 @@ function Hub.IsCharacterAlive(char)
 	return hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
 end
 
--- Phase 2: Reliable ProximityPrompt Trigger (Instant + Hold Support)
 function Hub.TriggerPrompt(prompt, abortCheckFn)
 	if not (prompt and prompt.Parent) then return false end
 
@@ -378,7 +374,6 @@ function Hub.LoadConfig()
 	end
 end
 
--- Call LoadConfig on startup right after defining Hub
 Hub.LoadConfig()
 
 function Hub.Shutdown()
@@ -445,7 +440,6 @@ function Hub.MakeButton(parent, text, bgColor, textColor)
 	return btn
 end
 
--- Reusable Editable Number Input + Per-Stat [RST] Button
 function Hub.CreateNumberControl(parent, labelText, configKey, minVal, maxVal, onChanged)
 	local row = Instance.new("Frame", parent)
 	row.Size = UDim2.new(1, 0, 0, 30)
@@ -509,7 +503,6 @@ function Hub.CreateNumberControl(parent, labelText, configKey, minVal, maxVal, o
 	return row, box
 end
 
--- Main Window Shell (490 x 430, Draggable, Low-Glare Slate)
 local main = Instance.new("Frame", gui)
 main.Name = "MainWindow"
 main.Size = UDim2.new(0, 490, 0, 430)
@@ -561,6 +554,7 @@ dockedHost.Size = UDim2.new(1, -20, 0, 224)
 dockedHost.Position = UDim2.new(0, 10, 0, 76)
 dockedHost.BackgroundColor3 = T.BgHeader
 Hub.StyleCard(dockedHost, 8, T.Border)
+
 -- ============================================================================
 -- MASTER DEV HUB v2.0 | PART 2B: TAB_SWITCHER_AND_CONSOLE
 -- ============================================================================
@@ -685,7 +679,6 @@ Hub.TabScrolls = {
 }
 Hub.SelectTab("ROUND")
 
--- Persistent Bottom Console Bar
 local consoleDock = Instance.new("Frame", main)
 consoleDock.Size = UDim2.new(1, -20, 0, 118)
 consoleDock.Position = UDim2.new(0, 10, 0, 306)
@@ -808,12 +801,13 @@ btnPopConsole.MouseButton1Click:Connect(function()
 		end
 	end
 end)
+
 -- ============================================================================
 -- MASTER DEV HUB v2.0 | PART 3A: ROUND_UI_AND_TOGGLES
 -- ============================================================================
 local roundScroll = Hub.TabScrolls.ROUND
 Hub.Round = {
-	EspMode = "OFF", -- "OFF", "HIGHLIGHT", "NAME", "BOTH"
+	EspMode = "OFF",
 	ShieldOn = false,
 	ButtonEspOn = false,
 	AutoButtonsOn = false,
@@ -902,6 +896,7 @@ function Hub.Round.ToggleRadar()
 	radarCard.Visible = Hub.Round.RadarVisible
 	Hub.Log("DEBUG", "ROUND", "Entity Radar visible: " .. tostring(Hub.Round.RadarVisible))
 end
+
 -- ============================================================================
 -- MASTER DEV HUB v2.0 | PART 3B: ROUND_LOGIC_AND_RADAR_LOOP
 -- ============================================================================
@@ -1178,13 +1173,14 @@ table.insert(Hub.CleanupCallbacks, function()
 		end
 	end
 end)
+
 -- ============================================================================
 -- MASTER DEV HUB v2.0 | PART 4A: ITEMS_UI_AND_HIGHLIGHTS
 -- ============================================================================
 local itemsScroll = Hub.TabScrolls.ITEMS
 Hub.Items = {
 	Collecting = false,
-	FilterMode = "ALL", -- "ALL" or "SPECIFIC"
+	FilterMode = "ALL",
 	SelectedTypes = {},
 	EspTypes = {},
 	AllEspOn = false,
@@ -1244,6 +1240,7 @@ catListFrame.AutomaticSize = Enum.AutomaticSize.Y
 catListFrame.BackgroundTransparency = 1
 Instance.new("UIListLayout", catListFrame).Padding = UDim.new(0, 4)
 
+-- Optimized getMapItems using Hub.Cache.Prompts
 local function getMapItems()
 	local folder = Workspace:FindFirstChild("Items")
 	if not folder then return {} end
@@ -1255,14 +1252,23 @@ local function getMapItems()
 	end
 
 	local found = {}
-	for _, item in ipairs(folder:GetChildren()) do
-		if not collectedModels[item] then
-			local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
-			local part = prompt and prompt.Parent
-			if prompt and prompt.Enabled and part and part:IsA("BasePart") then
-				local act = (prompt.ActionText or ""):lower()
-				if not string.find(act, "cost") and (act == "grab" or act == "collect" or act == "pick up" or act == "take") then
-					table.insert(found, {model = item, name = item.Name, prompt = prompt, part = part})
+	local processedModels = {}
+
+	for prompt, _ in pairs(Hub.Cache.Prompts) do
+		if prompt and prompt.Parent and prompt.Enabled and prompt:IsDescendantOf(folder) then
+			local model = prompt.Parent
+			while model and model.Parent and model.Parent ~= folder do
+				model = model.Parent
+			end
+
+			if model and model.Parent == folder and not collectedModels[model] and not processedModels[model] then
+				local part = prompt.Parent
+				if part and part:IsA("BasePart") then
+					local act = (prompt.ActionText or ""):lower()
+					if not string.find(act, "cost") and (act == "grab" or act == "collect" or act == "pick up" or act == "take") then
+						processedModels[model] = true
+						table.insert(found, {model = model, name = model.Name, prompt = prompt, part = part})
+					end
 				end
 			end
 		end
@@ -1302,6 +1308,7 @@ table.insert(Hub.CleanupCallbacks, function()
 	end
 	table.clear(itemHighlights)
 end)
+
 -- ============================================================================
 -- MASTER DEV HUB v2.0 | PART 4B: ITEMS_GRAB_LOOP_AND_REFRESH
 -- ============================================================================
@@ -1401,20 +1408,19 @@ function Hub.Items.ToggleCollect()
 				root = char and char:FindFirstChild("HumanoidRootPart")
 				if not root then break end
 
+				local rawItems = getMapItems()
 				local candidates = {}
-				for prompt in pairs(Hub.Cache.Prompts) do
-					if prompt and prompt.Parent and prompt.Enabled then
-						local p = prompt.Parent
-						if p and p:IsA("BasePart") then
-							if Hub.Items.FilterMode == "ALL" or Hub.Items.SelectedTypes[p.Name] then
-								local dist = (p.Position - root.Position).Magnitude
-								table.insert(candidates, {
-									prompt = prompt,
-									part = p,
-									dist = dist,
-								})
-							end
-						end
+				
+				for _, entry in ipairs(rawItems) do
+					if Hub.Items.FilterMode == "ALL" or Hub.Items.SelectedTypes[entry.name] then
+						local dist = (entry.part.Position - root.Position).Magnitude
+						table.insert(candidates, {
+							model = entry.model,
+							name = entry.name,
+							prompt = entry.prompt,
+							part = entry.part,
+							dist = dist,
+						})
 					end
 				end
 
@@ -1442,8 +1448,8 @@ function Hub.Items.ToggleCollect()
 					continue
 				end
 
-				Hub.Items.RefreshUI("Grabbing " .. safeTarget.part.Name)
-				Hub.Log("DETAILED", "ITEMS", "Grabbing: " .. safeTarget.part.Name)
+				Hub.Items.RefreshUI("Grabbing " .. safeTarget.name)
+				Hub.Log("DETAILED", "ITEMS", "Grabbing: " .. safeTarget.name)
 				camera.CameraType = Enum.CameraType.Scriptable
 
 				local pos = safeTarget.part.Position + Vector3.new(0, 3, 0)
@@ -1499,6 +1505,7 @@ Hub.SafeSpawn("ItemsRefreshLoop", function()
 		task.wait(1)
 	end
 end)
+
 -- ============================================================================
 -- MASTER DEV HUB v2.0 | PART 5A: LOBBY_AUTO_DIGGER
 -- ============================================================================
@@ -1542,7 +1549,6 @@ btnSyncBoth.TextSize = 10
 
 Hub.CreateNumberControl(lobbyScroll, "Dig Animation Delay (sec)", "DigDelay", 0.2, 5.0)
 
--- Auto-Digger State & Loot Tracker
 local columnHeights = {}
 local isPitCalibrated = false
 local isRecentlyDigging = false
@@ -1655,7 +1661,6 @@ local function runAutoDigLoop()
 			continue
 		end
 
-		-- Wait respectfully if Cat Quest Cycle currently holds the LobbyLock
 		if Hub.LobbyLock ~= nil and Hub.LobbyLock ~= "DIG" then
 			Hub.Log("DEBUG", "AutoDig", "Waiting for Cat Quest cycle to finish before digging...")
 			task.wait(1)
@@ -1746,6 +1751,7 @@ function Hub.Lobby.ToggleAutoDig()
 	end
 end
 btnAutoDig.MouseButton1Click:Connect(Hub.Lobby.ToggleAutoDig)
+
 -- ============================================================================
 -- MASTER DEV HUB v2.0 | PART 5B: LOBBY_CAT_QUEST_CYCLE
 -- ============================================================================
@@ -1885,7 +1891,6 @@ local function runCatCycleLoop()
 		local collectedSpots = {}
 		local activeCats = getActiveCats(root.Position, collectedSpots)
 
-		-- Wait out persistent cooldown before acquiring LobbyLock
 		if #activeCats == 0 then
 			local remaining = math.ceil(nextCatReadyTime - os.clock())
 			if remaining > 0 then
@@ -1903,7 +1908,6 @@ local function runCatCycleLoop()
 			end
 		end
 
-		-- Wait respectfully if Auto-Dig currently holds the LobbyLock
 		if Hub.LobbyLock ~= nil and Hub.LobbyLock ~= "CATS" then
 			Hub.Log("DEBUG", "CatCycle", "Waiting for Auto-Dig batch to finish before cat run...")
 			task.wait(1)
@@ -2005,6 +2009,7 @@ btnSyncBoth.MouseButton1Click:Connect(function()
 	btnSyncBoth.Text = targetState and "STOP BOTH LOBBY AUTOMATIONS" or "START BOTH (NON-CLASHING TURN-TAKING)"
 	btnSyncBoth.BackgroundColor3 = targetState and T.Danger or T.AccentSoft
 end)
+
 -- ============================================================================
 -- MASTER DEV HUB v2.0 | PART 6: MODULE_BOOSTERS_AND_FX
 -- ============================================================================
@@ -2018,11 +2023,9 @@ Hub.Boost = {
 	EscGuardOn = true,
 }
 
--- Editable WalkSpeed & StaminaRegen with Per-Stat [RST]
 Hub.CreateNumberControl(boostScroll, "Custom WalkSpeed (Default: 16)", "WalkSpeed", 16, 150)
 Hub.CreateNumberControl(boostScroll, "Custom Stamina Regen (Default: 1)", "StaminaRegen", 1, 100)
 
--- 2x3 Toggle Grid for Client Boosters & Esc Guard
 local bGrid = Instance.new("Frame", boostScroll)
 bGrid.Size = UDim2.new(1, 0, 0, 96)
 bGrid.BackgroundTransparency = 1
@@ -2038,7 +2041,6 @@ local btnFearToggle = Hub.MakeButton(bGrid, "[O] Zero Fear: OFF", T.BgCard, T.Te
 local btnVisToggle = Hub.MakeButton(bGrid, "[J] Clear Vision: OFF", T.BgCard, T.TextMain)
 local btnEscToggle = Hub.MakeButton(bGrid, "Esc Inv Guard: ON", T.Success, Color3.new(1, 1, 1))
 
--- Live Active Status Effects Viewer Card (Reads character.Head.StatusBar.Holder)
 local fxCard = Instance.new("Frame", boostScroll)
 fxCard.Size = UDim2.new(1, 0, 0, 84)
 fxCard.BackgroundColor3 = T.BgInput
@@ -2209,12 +2211,12 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	fxTitle.Text = string.format("ACTIVE STATUS EFFECTS (%d)", #lines)
 	fxBody.Text = (#lines > 0) and table.concat(lines, "\n") or "None active"
 end))
+
 -- ============================================================================
 -- MASTER DEV HUB v2.0 | PART 7 OF 7: MODULE_GUIDE_AND_KEYBINDS
 -- ============================================================================
 local guideScroll = Hub.TabScrolls.GUIDE
 
--- Keybind Configuration UI Section Header
 local kbHeaderCard = Instance.new("Frame", guideScroll)
 kbHeaderCard.Size = UDim2.new(1, 0, 0, 24)
 kbHeaderCard.BackgroundColor3 = T.BgCard
@@ -2288,7 +2290,6 @@ for _, info in ipairs(keybindLabels) do
 	end)
 end
 
--- Capture key rebind input globally
 Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gp)
 	if not Hub.Alive then return end
 	if bindingAction and bindingButton then
@@ -2304,7 +2305,6 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gp)
 		return
 	end
 
-	-- Esc Inventory Guard
 	if input.KeyCode == Enum.KeyCode.Escape and Hub.Boost.EscGuardOn then
 		task.defer(function()
 			local newGui = playerGui:FindFirstChild("NewGuiV2")
@@ -2346,4 +2346,4 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gp)
 	end
 end))
 
-Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 loaded with Customizable Keybinds!")
+Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 fully loaded & optimized!")
