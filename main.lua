@@ -188,6 +188,71 @@ function Hub.SafeTeleport(char, targetCF)
 	char:PivotTo(targetCF)
 end
 
+local TweenService = game:GetService("TweenService")
+
+function Hub.SmoothTeleport(char, targetCF, duration)
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not (char and root) then return end
+	
+	duration = duration or 0.35
+	Hub.UnfreezeCharacter(char)
+	
+	-- Anchor root temporarily during tween to avoid physics interference
+	root.Anchored = true
+	
+	local cfVal = Instance.new("CFrameValue")
+	cfVal.Value = char:GetPivot()
+	
+	local conn = cfVal.Changed:Connect(function(newCF)
+		if char and char.Parent then
+			char:PivotTo(newCF)
+		end
+	end)
+	
+	local tweenInfo = TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local tween = TweenService:Create(cfVal, tweenInfo, {Value = targetCF})
+	
+	tween:Play()
+	tween.Completed:Wait()
+	
+	conn:Disconnect()
+	cfVal:Destroy()
+	
+	root.Anchored = false
+	Hub.UnfreezeCharacter(char)
+	char:PivotTo(targetCF)
+end
+
+-- Phase 6: Event-Driven Workspace Cache (Prevents :GetDescendants() FPS lag)
+Hub.Cache = {
+	Prompts = {},
+	Entities = {},
+}
+
+local function trackDescendant(obj)
+	if not Hub.Alive then return end
+	if obj:IsA("ProximityPrompt") then
+		Hub.Cache.Prompts[obj] = true
+	elseif obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid") and obj ~= player.Character then
+		Hub.Cache.Entities[obj] = true
+	end
+end
+
+local function untrackDescendant(obj)
+	Hub.Cache.Prompts[obj] = nil
+	Hub.Cache.Entities[obj] = nil
+end
+
+-- Initial lightweight population & live event hooks
+task.spawn(function()
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		trackDescendant(obj)
+	end
+end)
+
+Hub.AddConn(Workspace.DescendantAdded:Connect(trackDescendant))
+Hub.AddConn(Workspace.DescendantRemoving:Connect(untrackDescendant))
+
 -- Phase 1: Centralized Character & Humanoid State Check
 function Hub.IsCharacterAlive(char)
 	char = char or player.Character
