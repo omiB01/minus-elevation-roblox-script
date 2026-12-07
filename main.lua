@@ -764,7 +764,7 @@ function Hub.Round.ToggleAutoButtons()
 				return startCF
 			end
 
-						while Hub.Alive and Hub.Round.AutoButtonsOn do
+			while Hub.Alive and Hub.Round.AutoButtonsOn do
 				char = player.Character
 				root = char and char:FindFirstChild("HumanoidRootPart")
 				local hum = char and char:FindFirstChildOfClass("Humanoid")
