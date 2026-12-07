@@ -64,6 +64,23 @@ local Hub = {
 		SafeRadius = 20,
 		DigDelay = 0.85,
 	},
+
+	-- Default Customizable Keybinds (Phase 3 Added Here)
+	Keybinds = {
+		ToggleMenu = Enum.KeyCode.RightShift,
+		EntityESP = Enum.KeyCode.X,
+		Shield = Enum.KeyCode.C,
+		ButtonESP = Enum.KeyCode.V,
+		AutoButtons = Enum.KeyCode.B,
+		Radar = Enum.KeyCode.U,
+		ItemGrab = Enum.KeyCode.L,
+		AutoDig = Enum.KeyCode.P,
+		CatQuest = Enum.KeyCode.K,
+		SpeedBoost = Enum.KeyCode.I,
+		Vitals = Enum.KeyCode.O,
+		Vision = Enum.KeyCode.J,
+		Shutdown = Enum.KeyCode.Equals,
+	},
 }
 
 local LEVEL_RANK = {
@@ -2065,83 +2082,96 @@ end))
 -- ============================================================================
 local guideScroll = Hub.TabScrolls.GUIDE
 
-local guideSections = {
-	{
-		title = "1. WINDOW, POP-OUTS & RESET CONTROLS",
-		body = "• [RightShift]: Hide or show the main Master Hub window.\n"
-			.. "• [POP OUT / DOCK]: Click POP OUT inside any tab or the Live Console to detach it into its own movable floating window.\n"
-			.. "• [RESET ALL] & [RST]: Type exact numbers into any box and press Enter. Click [RST] beside a box to restore that stat, or [RESET ALL] in the header to revert every modifier.\n"
-			.. "• [SHUTDOWN] or [=]: Completely stops all loops, destroys ESP highlights, restores camera/stats, and unloads the hub.",
-	},
-	{
-		title = "2. ROUND TAB — ENTITIES & OBJECTIVES",
-		body = "• [X] Entity ESP: Cycles OFF -> HIGHLIGHT -> NAME -> BOTH using each entity's live Tint color.\n"
-			.. "• [C] Repulsion Shield: Pushes entities outside your Safe Radius (default 20 studs) and adds a cyan glow.\n"
-			.. "• [V] Button ESP: Highlights unpressed round buttons in green.\n"
-			.. "• [B] Safe Auto-Buttons: Checks Line-of-Sight before teleporting to press buttons and returns safely.\n"
-			.. "• [U] Live Entity Radar: Shows live distance, IN SIGHT (ALERT!), IN SIGHT (FAR), or HIDDEN status.",
-	},
-	{
-		title = "3. ITEMS TAB — SAFE COLLECTOR & CATEGORY ESP",
-		body = "• [L] Start Safe Grab: Collects uncollected map items while avoiding entities within your Safe Radius.\n"
-			.. "• Category Rows: Click the left button ([✓] Item) to filter specific items, or click [ESP] on the right for color-coded 3D Highlights per item category.",
-	},
-	{
-		title = "4. LOBBY TAB — NON-CLASHING AUTO-FARM CYCLES",
-		body = "• [P] Memory Auto-Dig: Equips/grabs Shovel, calibrates pit depth (X: -4..5, Z: -4..4, Y: 16..1), remembers column heights, and logs a grouped loot summary.\n"
-			.. "• [K] Cat Quest Cycle: Accepts quest from Cat Dummy at counter, retrieves 5 cats, turns in, restores avatar/camera, and counts down the 10-minute cooldown.\n"
-			.. "• Turn-Taking Lock: Both farms share Hub.LobbyLock so they wait politely instead of interrupting each other.",
-	},
-	{
-		title = "5. BOOST / FX TAB & LIVE CONSOLE",
-		body = "• [I] Speed Boost | [O] Inf Stamina, Battery & Zero Fear | [J] Clear Vision (removes fog & blur effects).\n"
-			.. "• Active Status Effects: Displays live buffs/debuffs from Head.StatusBar.Holder.\n"
-			.. "• Live Console: Switch LOG: BASIC / DETAILED / DEBUG anytime. Red [ERROR] lines catch script issues automatically.",
-	},
+-- Keybind Configuration UI Section Header
+local kbHeaderCard = Instance.new("Frame", guideScroll)
+kbHeaderCard.Size = UDim2.new(1, 0, 0, 24)
+kbHeaderCard.BackgroundColor3 = T.BgCard
+Hub.StyleCard(kbHeaderCard, 6, T.Border)
+
+local kbHeaderLbl = Instance.new("TextLabel", kbHeaderCard)
+kbHeaderLbl.Size = UDim2.new(1, -16, 1, 0)
+kbHeaderLbl.Position = UDim2.new(0, 8, 0, 0)
+kbHeaderLbl.BackgroundTransparency = 1
+kbHeaderLbl.Text = "CUSTOMIZABLE KEYBINDS (Click button to rebind)"
+kbHeaderLbl.TextColor3 = T.Accent
+kbHeaderLbl.Font = Enum.Font.GothamBold
+kbHeaderLbl.TextSize = 10
+kbHeaderLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local keybindsContainer = Instance.new("Frame", guideScroll)
+keybindsContainer.Size = UDim2.new(1, 0, 0, 0)
+keybindsContainer.AutomaticSize = Enum.AutomaticSize.Y
+keybindsContainer.BackgroundTransparency = 1
+Instance.new("UIListLayout", keybindsContainer).Padding = UDim.new(0, 4)
+
+local bindingAction = nil
+local bindingButton = nil
+
+local keybindLabels = {
+	{name = "ToggleMenu", label = "Toggle Main Window"},
+	{name = "EntityESP", label = "Toggle Entity ESP"},
+	{name = "Shield", label = "Toggle Repulsion Shield"},
+	{name = "ButtonESP", label = "Toggle Button ESP"},
+	{name = "AutoButtons", label = "Toggle Safe Auto-Buttons"},
+	{name = "Radar", label = "Toggle Entity Radar"},
+	{name = "ItemGrab", label = "Toggle Safe Item Grab"},
+	{name = "AutoDig", label = "Toggle Memory Auto-Dig"},
+	{name = "CatQuest", label = "Toggle Cat Quest Cycle"},
+	{name = "SpeedBoost", label = "Toggle Speed Boost"},
+	{name = "Vitals", label = "Toggle Inf Vitals / Zero Fear"},
+	{name = "Vision", label = "Toggle Clear Vision"},
+	{name = "Shutdown", label = "Shutdown / Unload Hub"},
 }
 
-for _, sec in ipairs(guideSections) do
-	local card = Instance.new("Frame", guideScroll)
-	card.Size = UDim2.new(1, 0, 0, 0)
-	card.AutomaticSize = Enum.AutomaticSize.Y
-	card.BackgroundColor3 = T.BgCard
-	Hub.StyleCard(card, 7, T.Border)
-
-	local pad = Instance.new("UIPadding", card)
-	pad.PaddingTop = UDim.new(0, 6)
-	pad.PaddingBottom = UDim.new(0, 6)
-	pad.PaddingLeft = UDim.new(0, 8)
-	pad.PaddingRight = UDim.new(0, 8)
-
-	local layout = Instance.new("UIListLayout", card)
-	layout.Padding = UDim.new(0, 3)
-
-	local h = Instance.new("TextLabel", card)
-	h.Size = UDim2.new(1, 0, 0, 16)
-	h.BackgroundTransparency = 1
-	h.Text = sec.title
-	h.TextColor3 = T.Accent
-	h.Font = Enum.Font.GothamBold
-	h.TextSize = 10
-	h.TextXAlignment = Enum.TextXAlignment.Left
-
-	local b = Instance.new("TextLabel", card)
-	b.Size = UDim2.new(1, 0, 0, 0)
-	b.AutomaticSize = Enum.AutomaticSize.Y
-	b.BackgroundTransparency = 1
-	b.Text = sec.body
-	b.TextColor3 = T.TextSub
-	b.Font = Enum.Font.Gotham
-	b.TextSize = 10
-	b.TextWrapped = true
-	b.TextXAlignment = Enum.TextXAlignment.Left
+for _, kb in ipairs(keybindsContainer:GetChildren()) do
+	if kb:IsA("Frame") then kb:Destroy() end
 end
 
--- Unified Non-Overlapping Global Keybind Listener
+for _, info in ipairs(keybindLabels) do
+	local row = Instance.new("Frame", keybindsContainer)
+	row.Size = UDim2.new(1, 0, 0, 26)
+	row.BackgroundTransparency = 1
+
+	local lbl = Instance.new("TextLabel", row)
+	lbl.Size = UDim2.new(0.6, 0, 1, 0)
+	lbl.Position = UDim2.new(0, 4, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = info.label
+	lbl.TextColor3 = T.TextSub
+	lbl.Font = Enum.Font.GothamMedium
+	lbl.TextSize = 10
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+
+	local btn = Hub.MakeButton(row, tostring(Hub.Keybinds[info.name].Name), T.BgCard, T.TextMain)
+	btn.Size = UDim2.new(0.4, 0, 1, 0)
+	btn.Position = UDim2.new(0.6, 0, 0, 0)
+	btn.TextSize = 10
+
+	btn.MouseButton1Click:Connect(function()
+		if bindingAction then return end
+		bindingAction = info.name
+		bindingButton = btn
+		btn.Text = "PRESS ANY KEY..."
+		btn.BackgroundColor3 = T.Warning
+	end)
+end
+
+-- Capture key rebind input globally
 Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gp)
 	if not Hub.Alive then return end
+	if bindingAction and bindingButton then
+		if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
+			Hub.Keybinds[bindingAction] = input.KeyCode
+			bindingButton.Text = tostring(input.KeyCode.Name)
+			bindingButton.BackgroundColor3 = T.BgCard
+			Hub.Log("BASIC", "SYSTEM", string.format("Keybind for %s updated to %s", bindingAction, input.KeyCode.Name))
+			bindingAction = nil
+			bindingButton = nil
+		end
+		return
+	end
 
-	-- Esc Inventory Guard (runs even if Esc is processed by Roblox menu)
+	-- Esc Inventory Guard
 	if input.KeyCode == Enum.KeyCode.Escape and Hub.Boost.EscGuardOn then
 		task.defer(function()
 			local newGui = playerGui:FindFirstChild("NewGuiV2")
@@ -2151,37 +2181,36 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gp)
 		return
 	end
 
-	-- Ignore hotkeys while typing in any TextBox or game chat
 	if gp then return end
 	local k = input.KeyCode
 
-	if k == Enum.KeyCode.RightShift then
+	if k == Hub.Keybinds.ToggleMenu then
 		Hub.MainWindow.Visible = not Hub.MainWindow.Visible
-	elseif k == Enum.KeyCode.X then
+	elseif k == Hub.Keybinds.EntityESP then
 		Hub.Round.CycleEntityESP()
-	elseif k == Enum.KeyCode.C then
+	elseif k == Hub.Keybinds.Shield then
 		Hub.Round.ToggleShield()
-	elseif k == Enum.KeyCode.V then
+	elseif k == Hub.Keybinds.ButtonESP then
 		Hub.Round.ToggleButtonESP()
-	elseif k == Enum.KeyCode.B then
+	elseif k == Hub.Keybinds.AutoButtons then
 		Hub.Round.ToggleAutoButtons()
-	elseif k == Enum.KeyCode.U then
+	elseif k == Hub.Keybinds.Radar then
 		Hub.Round.ToggleRadar()
-	elseif k == Enum.KeyCode.L then
+	elseif k == Hub.Keybinds.ItemGrab then
 		Hub.Items.ToggleCollect()
-	elseif k == Enum.KeyCode.P then
+	elseif k == Hub.Keybinds.AutoDig then
 		Hub.Lobby.ToggleAutoDig()
-	elseif k == Enum.KeyCode.K then
+	elseif k == Hub.Keybinds.CatQuest then
 		Hub.Lobby.ToggleAutoCat()
-	elseif k == Enum.KeyCode.I then
+	elseif k == Hub.Keybinds.SpeedBoost then
 		Hub.Boost.ToggleSpeed()
-	elseif k == Enum.KeyCode.O then
+	elseif k == Hub.Keybinds.Vitals then
 		Hub.Boost.ToggleVitals()
-	elseif k == Enum.KeyCode.J then
+	elseif k == Hub.Keybinds.Vision then
 		Hub.Boost.ToggleVision()
-	elseif k == Enum.KeyCode.Equals then
+	elseif k == Hub.Keybinds.Shutdown then
 		Hub.Shutdown()
 	end
 end))
 
-Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 loaded! Press [RightShift] to hide/show or check GUIDE tab.")
+Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 loaded with Customizable Keybinds!")
