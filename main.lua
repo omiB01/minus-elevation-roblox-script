@@ -171,6 +171,46 @@ function Hub.SafeTeleport(char, targetCF)
 	char:PivotTo(targetCF)
 end
 
+-- Phase 1: Centralized Character & Humanoid State Check
+function Hub.IsCharacterAlive(char)
+	char = char or player.Character
+	if not char or not char.Parent then return false end
+	local root = char:FindFirstChild("HumanoidRootPart")
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if not (root and hum) then return false end
+	return hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
+end
+
+-- Phase 2: Reliable ProximityPrompt Trigger (Instant + Hold Support)
+function Hub.TriggerPrompt(prompt, abortCheckFn)
+	if not (prompt and prompt.Parent) then return false end
+
+	if prompt.HoldDuration <= 0 then
+		if typeof(fireproximityprompt) == "function" then
+			pcall(fireproximityprompt, prompt)
+		else
+			prompt:InputHoldBegin()
+			task.wait(0.05)
+			prompt:InputHoldEnd()
+		end
+		return true
+	end
+
+	prompt:InputHoldBegin()
+	local held = 0
+	local targetDur = prompt.HoldDuration + 0.05
+	while held < targetDur and Hub.Alive do
+		if abortCheckFn and abortCheckFn() then
+			prompt:InputHoldEnd()
+			return false
+		end
+		task.wait(0.05)
+		held += 0.05
+	end
+	prompt:InputHoldEnd()
+	return true
+end
+
 function Hub.IsPositionSafe(checkPos, ignoreObj)
 	local entities = Workspace:FindFirstChild("Entities")
 	if not entities then return true end
@@ -766,11 +806,10 @@ function Hub.Round.ToggleAutoButtons()
 
 			while Hub.Alive and Hub.Round.AutoButtonsOn do
 				char = player.Character
-				root = char and char:FindFirstChild("HumanoidRootPart")
-				local hum = char and char:FindFirstChildOfClass("Humanoid")
-				if not (root and hum) or hum.Health <= 0 then
+				if not Hub.IsCharacterAlive(char) then
 					break
 				end
+				root = char.HumanoidRootPart
 
 				local buttonsFolder = Workspace:FindFirstChild("Buttons") or Workspace
 				local allButtons = {}
@@ -830,22 +869,23 @@ function Hub.Round.ToggleAutoButtons()
 					continue
 				end
 
-				safeBtn.prompt:InputHoldBegin()
-				if safeBtn.prompt.HoldDuration > 0 then
-					local held = 0
-					while held < safeBtn.prompt.HoldDuration + 0.05 and Hub.Alive and Hub.Round.AutoButtonsOn do
-						if not Hub.IsPositionSafe(standPos, safeBtn.part) then
-							safeBtn.prompt:InputHoldEnd()
-							Hub.Log("DETAILED", "AutoButtons", "Entity entered LoS during hold—retreating!")
-							Hub.SafeTeleport(char, getSafeRetreatCF())
-							Hub.RestoreCamera(nil)
-							break
-						end
-						task.wait(0.05)
-						held += 0.05
+				local triggered = Hub.TriggerPrompt(safeBtn.prompt, function()
+					if not Hub.Round.AutoButtonsOn or not Hub.IsCharacterAlive(char) then
+						return true
 					end
+					if not Hub.IsPositionSafe(standPos, safeBtn.part) then
+						Hub.Log("DETAILED", "AutoButtons", "Entity entered LoS during hold—retreating!")
+						Hub.SafeTeleport(char, getSafeRetreatCF())
+						Hub.RestoreCamera(nil)
+						return true
+					end
+					return false
+				end)
+
+				if not triggered then
+					task.wait(0.5)
+					continue
 				end
-				safeBtn.prompt:InputHoldEnd()
 				task.wait(0.3)
 			end
 
@@ -1264,11 +1304,10 @@ function Hub.Items.ToggleCollect()
 				table.insert(visitedSafeCFrames, targetCF)
 				task.wait(0.12)
 
-				safeTarget.prompt:InputHoldBegin()
-				if safeTarget.prompt.HoldDuration > 0 then
-					task.wait(safeTarget.prompt.HoldDuration + 0.05)
-				end
-				safeTarget.prompt:InputHoldEnd()
+				if not Hub.IsCharacterAlive(char) then break end
+				Hub.TriggerPrompt(safeTarget.prompt, function()
+					return not (Hub.Alive and Hub.Items.Collecting and Hub.IsCharacterAlive(char))
+				end)
 
 				collectedModels[safeTarget.model] = true
 				Hub.Items.RefreshUI()
@@ -1434,9 +1473,7 @@ local function ensureShovelEquipped()
 		camera.CFrame = CFrame.lookAt(standPos + Vector3.new(0, 2, 0), giver.Position)
 		task.wait(0.2)
 
-		prompt:InputHoldBegin()
-		if prompt.HoldDuration > 0 then task.wait(prompt.HoldDuration + 0.1) end
-		prompt:InputHoldEnd()
+		Hub.TriggerPrompt(prompt)
 		task.wait(0.35)
 
 		Hub.SafeTeleport(char, oldCF)
@@ -1621,9 +1658,7 @@ local function interactWithCatDummy(mode)
 	task.wait(0.45)
 
 	prompt.Enabled = true
-	prompt:InputHoldBegin()
-	if prompt.HoldDuration > 0 then task.wait(prompt.HoldDuration + 0.05) end
-	prompt:InputHoldEnd()
+	Hub.TriggerPrompt(prompt)
 
 	local newGui = playerGui:FindFirstChild("NewGuiV2")
 	local dialog = newGui and newGui:FindFirstChild("DialogFrame")
@@ -1769,9 +1804,10 @@ local function runCatCycleLoop()
 			camera.CFrame = CFrame.lookAt(standPos + Vector3.new(0, 2, 0.05), target.part.Position)
 			task.wait(0.15)
 
-			target.prompt:InputHoldBegin()
-			if target.prompt.HoldDuration > 0 then task.wait(target.prompt.HoldDuration + 0.05) end
-			target.prompt:InputHoldEnd()
+			if not Hub.IsCharacterAlive(char) then break end
+			Hub.TriggerPrompt(target.prompt, function()
+				return not (Hub.Alive and Hub.Lobby.AutoCatOn and Hub.IsCharacterAlive(char))
+			end)
 
 			collectedSpots[target.spot] = true
 			retrieved += 1
