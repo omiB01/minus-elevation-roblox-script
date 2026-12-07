@@ -1442,8 +1442,8 @@ function Hub.Items.ToggleCollect()
 					continue
 				end
 
-				Hub.Items.RefreshUI("Grabbing " .. safeTarget.name)
-				Hub.Log("DETAILED", "ITEMS", "Grabbing: " .. safeTarget.name)
+				Hub.Items.RefreshUI("Grabbing " .. safeTarget.part.Name)
+				Hub.Log("DETAILED", "ITEMS", "Grabbing: " .. safeTarget.part.Name)
 				camera.CameraType = Enum.CameraType.Scriptable
 
 				local pos = safeTarget.part.Position + Vector3.new(0, 3, 0)
