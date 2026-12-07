@@ -951,10 +951,10 @@ function Hub.Round.ToggleAutoButtons()
 				end
 				root = char.HumanoidRootPart
 
-				local buttonsFolder = Workspace:FindFirstChild("Buttons") or Workspace
+				local buttonsFolder = Workspace:FindFirstChild("Buttons")
 				local allButtons = {}
-				for _, obj in ipairs(buttonsFolder:GetDescendants()) do
-					if obj:IsA("ProximityPrompt") and obj.Enabled then
+				for obj in pairs(Hub.Cache.Prompts) do
+					if obj and obj.Parent and obj.Enabled and (not buttonsFolder or obj:IsDescendantOf(buttonsFolder)) then
 						local p = obj.Parent
 						if p and p:IsA("BasePart") then
 							table.insert(allButtons, {
@@ -1402,10 +1402,19 @@ function Hub.Items.ToggleCollect()
 				if not root then break end
 
 				local candidates = {}
-				for _, entry in ipairs(getMapItems()) do
-					if Hub.Items.FilterMode == "ALL" or Hub.Items.SelectedTypes[entry.name] then
-						entry.dist = (entry.part.Position - root.Position).Magnitude
-						table.insert(candidates, entry)
+				for prompt in pairs(Hub.Cache.Prompts) do
+					if prompt and prompt.Parent and prompt.Enabled then
+						local p = prompt.Parent
+						if p and p:IsA("BasePart") then
+							if Hub.Items.FilterMode == "ALL" or Hub.Items.SelectedTypes[p.Name] then
+								local dist = (p.Position - root.Position).Magnitude
+								table.insert(candidates, {
+									prompt = prompt,
+									part = p,
+									dist = dist,
+								})
+							end
+						end
 					end
 				end
 
