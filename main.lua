@@ -261,8 +261,64 @@ function Hub.ResetAllStats()
 	Hub.Log("BASIC", "SYSTEM", "All stats & modifiers reset to game defaults.")
 end
 
+local CONFIG_FILE = "MasterDevHubV2_Config.json"
+
+function Hub.SaveConfig()
+	if typeof(writefile) ~= "function" then return end
+	local saveData = {
+		Config = Hub.Config,
+		Keybinds = {}
+	}
+	for name, key in pairs(Hub.Keybinds) do
+		saveData.Keybinds[name] = key.Name
+	end
+	
+	local success, encoded = pcall(function()
+		return game:GetService("HttpService"):JSONEncode(saveData)
+	end)
+	
+	if success then
+		pcall(writefile, CONFIG_FILE, encoded)
+		Hub.Log("DETAILED", "CONFIG", "Saved configuration & keybinds to file.")
+	end
+end
+
+function Hub.LoadConfig()
+	if typeof(readfile) ~= "function" or typeof(isfile) ~= "function" then return end
+	if not isfile(CONFIG_FILE) then return end
+	
+	local success, raw = pcall(readfile, CONFIG_FILE)
+	if not success or not raw then return end
+	
+	local decodedSuccess, decoded = pcall(function()
+		return game:GetService("HttpService"):JSONDecode(raw)
+	end)
+	
+	if decodedSuccess and decoded then
+		if decoded.Config then
+			for k, v in pairs(decoded.Config) do
+				if Hub.Config[k] ~= nil then
+					Hub.Config[k] = v
+				end
+			end
+		end
+		if decoded.Keybinds then
+			for name, keyName in pairs(decoded.Keybinds) do
+				if Enum.KeyCode[keyName] then
+					Hub.Keybinds[name] = Enum.KeyCode[keyName]
+				end
+			end
+		end
+		Hub.Log("BASIC", "CONFIG", "Loaded saved configuration & keybinds from file.")
+	end
+end
+
+-- Call LoadConfig on startup right after defining Hub
+Hub.LoadConfig()
+
 function Hub.Shutdown()
 	if not Hub.Alive then return end
+	Hub.SaveConfig()
 	Hub.Alive = false
 	Hub.LobbyLock = nil
 
@@ -366,6 +422,7 @@ function Hub.CreateNumberControl(parent, labelText, configKey, minVal, maxVal, o
 			box.Text = tostring(num)
 			Hub.Log("DETAILED", "CONFIG", string.format("%s set to %s", labelText, tostring(num)))
 			if onChanged then pcall(onChanged, num) end
+			Hub.SaveConfig()
 		else
 			box.Text = tostring(Hub.Config[configKey])
 		end
@@ -378,6 +435,7 @@ function Hub.CreateNumberControl(parent, labelText, configKey, minVal, maxVal, o
 		box.Text = tostring(def)
 		Hub.Log("DETAILED", "CONFIG", string.format("%s reset to default (%s)", labelText, tostring(def)))
 		if onChanged then pcall(onChanged, def) end
+		Hub.SaveConfig()
 	end)
 
 	table.insert(Hub.ResetCallbacks, function()
@@ -2165,6 +2223,7 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gp)
 			bindingButton.Text = tostring(input.KeyCode.Name)
 			bindingButton.BackgroundColor3 = T.BgCard
 			Hub.Log("BASIC", "SYSTEM", string.format("Keybind for %s updated to %s", bindingAction, input.KeyCode.Name))
+			Hub.SaveConfig()
 			bindingAction = nil
 			bindingButton = nil
 		end
