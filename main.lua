@@ -65,7 +65,7 @@ local Hub = {
 		DigDelay = 0.85,
 	},
 
-	-- Default Customizable Keybinds (Phase 3 Added Here)
+	-- Default Customizable Keybinds
 	Keybinds = {
 		ToggleMenu = Enum.KeyCode.RightShift,
 		EntityESP = Enum.KeyCode.X,
@@ -222,7 +222,7 @@ function Hub.SmoothTeleport(char, targetCF, duration)
 	char:PivotTo(targetCF)
 end
 
--- Phase 6: Event-Driven Workspace Cache (Prevents :GetDescendants() FPS lag)
+-- Phase 6: Event-Driven Workspace Cache
 Hub.Cache = {
 	Prompts = {},
 	Entities = {},
@@ -898,7 +898,7 @@ function Hub.Round.ToggleRadar()
 end
 
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 3B: ROUND_LOGIC_AND_RADAR_LOOP
+-- MASTER DEV HUB v2.0 | PART 3B: ROUND_LOGIC_AND_RADAR_LOOP (WITH STEP 3 THROTTLE)
 -- ============================================================================
 local function checkEntityLoS(ent, char, root)
 	if not (ent and char and root) then return false end
@@ -1040,7 +1040,8 @@ btnShield.MouseButton1Click:Connect(Hub.Round.ToggleShield)
 btnBtnESP.MouseButton1Click:Connect(Hub.Round.ToggleButtonESP)
 btnAutoBtn.MouseButton1Click:Connect(Hub.Round.ToggleAutoButtons)
 
-local roundTick = 0
+-- Step 3: DeltaTime Accumulator for Throttling Radar & ESP Refresh Rates (~5 updates per second)
+local radarThrottle = 0
 Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	if not Hub.Alive then return end
 	local entitiesFolder = Workspace:FindFirstChild("Entities")
@@ -1060,9 +1061,9 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
-	roundTick += dt
-	if roundTick < 0.25 then return end
-	roundTick = 0
+	radarThrottle += dt
+	if radarThrottle < 0.2 then return end
+	radarThrottle = 0
 
 	local activeEnts = entitiesFolder and entitiesFolder:GetChildren() or {}
 	radarHdr.Text = string.format("LIVE ENTITY RADAR [U: Toggle] — Active: %d", #activeEnts)
@@ -1240,7 +1241,6 @@ catListFrame.AutomaticSize = Enum.AutomaticSize.Y
 catListFrame.BackgroundTransparency = 1
 Instance.new("UIListLayout", catListFrame).Padding = UDim.new(0, 4)
 
--- Optimized getMapItems using Hub.Cache.Prompts
 local function getMapItems()
 	local folder = Workspace:FindFirstChild("Items")
 	if not folder then return {} end
@@ -2346,4 +2346,4 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gp)
 	end
 end))
 
-Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 fully loaded & optimized!")
+Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 fully loaded & throttled!")
