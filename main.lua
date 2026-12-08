@@ -2089,7 +2089,7 @@ local function refreshPlayerList()
 					if item:IsA("Tool") then table.insert(itemsList, item.Name) end
 				end
 			end
-			local itemsStr = #itemsList > 0 and table.concat(itemsList, ", ") else "None"
+			local itemsStr = #itemsList > 0 and table.concat(itemsList, ", ") or "None"
 			row.infoLbl.Text = string.format("HP: %d/%d | Items: %s", hp, maxHp, itemsStr)
 		end
 	end
