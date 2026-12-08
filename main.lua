@@ -2012,13 +2012,18 @@ local playerRows = {}
 local function refreshPlayerList()
 	for p, row in pairs(playerRows) do
 		if not p or not p.Parent then
-			row.holder:Destroy()
+			if row and row.holder then
+				row.holder:Destroy()
+			end
 			playerRows[p] = nil
 		end
 	end
 
-	for _, p in ipairs(Players:GetPlayers()) do
-		if p ~= player then
+	local playersList = Players:GetPlayers()
+	if type(playersList) ~= "table" then return end
+
+	for _, p in ipairs(playersList) do
+		if p and p.Parent and p ~= player then
 			local row = playerRows[p]
 			if not row then
 				local holder = Instance.new("Frame", playerListContainer)
@@ -2030,7 +2035,7 @@ local function refreshPlayerList()
 				nameLbl.Size = UDim2.new(0.6, -10, 0, 20)
 				nameLbl.Position = UDim2.new(0, 8, 0, 4)
 				nameLbl.BackgroundTransparency = 1
-				nameLbl.Text = p.Name .. " (" .. p.DisplayName .. ")"
+				nameLbl.Text = tostring(p.Name) .. " (" .. tostring(p.DisplayName) .. ")"
 				nameLbl.TextColor3 = T.TextMain
 				nameLbl.Font = Enum.Font.GothamBold
 				nameLbl.TextSize = 10
@@ -2052,7 +2057,7 @@ local function refreshPlayerList()
 				specBtn.TextSize = 9
 
 				row = {holder = holder, infoLbl = infoLbl, specBtn = specBtn}
-                playerRows[p] = row
+				playerRows[p] = row
 
 				specBtn.MouseButton1Click:Connect(function()
 					if spectatorTarget == p then
@@ -2063,9 +2068,11 @@ local function refreshPlayerList()
 						Hub.Log("BASIC", "PLAYERS", "Stopped spectating " .. p.Name)
 					else
 						spectatorTarget = p
-						for otherP, otherRow in pairs(playerRows) do
-							otherRow.specBtn.Text = "SPECTATE"
-							otherRow.specBtn.BackgroundColor3 = T.BgHeader
+						for _, otherRow in pairs(playerRows) do
+							if otherRow and otherRow.specBtn then
+								otherRow.specBtn.Text = "SPECTATE"
+								otherRow.specBtn.BackgroundColor3 = T.BgHeader
+							end
 						end
 						specBtn.Text = "UNSPECTATE"
 						specBtn.BackgroundColor3 = T.Danger
@@ -2074,7 +2081,6 @@ local function refreshPlayerList()
 				end)
 			end
 
-			-- Safe live stats & item inventory scan
 			local char = p.Character
 			local hum = char and char:FindFirstChildOfClass("Humanoid")
 			local hp = hum and math.floor(hum.Health) or 0
@@ -2083,16 +2089,28 @@ local function refreshPlayerList()
 			local itemsList = {}
 			local backpack = p:FindFirstChild("Backpack")
 			if backpack then
-				for _, item in ipairs(backpack:GetChildren()) do
-					table.insert(itemsList, item.Name)
+				local okPack, packChildren = pcall(function() return backpack:GetChildren() end)
+				if okPack and type(packChildren) == "table" then
+					for _, item in ipairs(packChildren) do
+						if item and item:IsA("Tool") then
+							table.insert(itemsList, item.Name)
+						end
+					end
 				end
 			end
+
 			if char then
-				for _, item in ipairs(char:GetChildren()) do
-					if item:IsA("Tool") then table.insert(itemsList, item.Name) end
+				local okChar, charChildren = pcall(function() return char:GetChildren() end)
+				if okChar and type(charChildren) == "table" then
+					for _, item in ipairs(charChildren) do
+						if item and item:IsA("Tool") then
+							table.insert(itemsList, item.Name)
+						end
+					end
 				end
 			end
-			local itemsStr = #itemsList > 0 and table.concat(itemsList, ", ") or "None"
+
+			local itemsStr = (#itemsList > 0) and table.concat(itemsList, ", ") or "None"
 			row.infoLbl.Text = string.format("HP: %d/%d | Items: %s", hp, maxHp, itemsStr)
 		end
 	end
