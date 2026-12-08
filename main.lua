@@ -2081,8 +2081,11 @@ local function refreshPlayerList()
 			local maxHp = hum and math.floor(hum.MaxHealth) or 100
 
 			local itemsList = {}
-			for _, item in ipairs(p.Backpack:GetChildren()) do
-				table.insert(itemsList, item.Name)
+			local backpack = p:FindFirstChildOfClass("Backpack") or p:FindFirstChild("Backpack")
+			if backpack then
+				for _, item in ipairs(backpack:GetChildren()) do
+					table.insert(itemsList, item.Name)
+				end
 			end
 			if char then
 				for _, item in ipairs(char:GetChildren()) do
