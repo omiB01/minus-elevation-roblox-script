@@ -14,6 +14,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 local TextChatService = game:GetService("TextChatService")
 local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
@@ -26,12 +27,32 @@ local function safeIpairs(tbl)
 	return function() return nil end
 end
 
+local function colorToTbl(c)
+	return {
+		R = math.floor((c and c.R or 0) * 255 + 0.5),
+		G = math.floor((c and c.G or 0) * 255 + 0.5),
+		B = math.floor((c and c.B or 0) * 255 + 0.5),
+	}
+end
+
+local function tblToColor(t, fallback)
+	if type(t) == "table" and tonumber(t.R) and tonumber(t.G) and tonumber(t.B) then
+		return Color3.fromRGB(
+			math.clamp(tonumber(t.R), 0, 255),
+			math.clamp(tonumber(t.G), 0, 255),
+			math.clamp(tonumber(t.B), 0, 255)
+		)
+	end
+	return fallback
+end
+
 local Hub = {
 	Alive = true,
 	Connections = {},
 	Highlights = {},
 	CleanupCallbacks = {},
 	ResetCallbacks = {},
+	Refs = {},
 
 	-- Mutual-Exclusion Lock for Lobby Automation ("DIG", "CATS", or nil)
 	LobbyLock = nil,
@@ -41,7 +62,8 @@ local Hub = {
 	LogHistory = {},
 	OnLogAdded = nil,
 
-	-- Comfortable Low-Glare Aesthetic Theme Palette
+	-- Active Theme Preset & Palette
+	ThemePreset = "LowGlareDark",
 	Theme = {
 		BgMain = Color3.fromRGB(19, 21, 27),
 		BgHeader = Color3.fromRGB(25, 28, 36),
@@ -335,19 +357,32 @@ function Hub.SaveConfig()
 	if typeof(writefile) ~= "function" then return end
 	local saveData = {
 		Config = Hub.Config,
-		Keybinds = {}
+		Keybinds = {},
+		ThemePreset = Hub.ThemePreset,
+		Theme = {
+			BgMain = colorToTbl(Hub.Theme.BgMain),
+			BgHeader = colorToTbl(Hub.Theme.BgHeader),
+			BgCard = colorToTbl(Hub.Theme.BgCard),
+			BgInput = colorToTbl(Hub.Theme.BgInput),
+			BgConsole = colorToTbl(Hub.Theme.BgConsole),
+			Border = colorToTbl(Hub.Theme.Border),
+			Accent = colorToTbl(Hub.Theme.Accent),
+			AccentSoft = colorToTbl(Hub.Theme.AccentSoft),
+			TextMain = colorToTbl(Hub.Theme.TextMain),
+			TextSub = colorToTbl(Hub.Theme.TextSub),
+		},
 	}
 	for name, key in pairs(Hub.Keybinds) do
 		saveData.Keybinds[name] = key.Name
 	end
 
 	local success, encoded = pcall(function()
-		return game:GetService("HttpService"):JSONEncode(saveData)
+		return HttpService:JSONEncode(saveData)
 	end)
 
 	if success then
 		pcall(writefile, CONFIG_FILE, encoded)
-		Hub.Log("DETAILED", "CONFIG", "Saved configuration & keybinds to file.")
+		Hub.Log("DETAILED", "CONFIG", "Saved configuration, keybinds & theme to file.")
 	end
 end
 
@@ -359,7 +394,7 @@ function Hub.LoadConfig()
 	if not success or not raw then return end
 
 	local decodedSuccess, decoded = pcall(function()
-		return game:GetService("HttpService"):JSONDecode(raw)
+		return HttpService:JSONDecode(raw)
 	end)
 
 	if decodedSuccess and decoded then
@@ -377,7 +412,17 @@ function Hub.LoadConfig()
 				end
 			end
 		end
-		Hub.Log("BASIC", "CONFIG", "Loaded saved configuration & keybinds from file.")
+		if decoded.ThemePreset then
+			Hub.ThemePreset = decoded.ThemePreset
+		end
+		if decoded.Theme then
+			for k, cTbl in pairs(decoded.Theme) do
+				if Hub.Theme[k] ~= nil then
+					Hub.Theme[k] = tblToColor(cTbl, Hub.Theme[k])
+				end
+			end
+		end
+		Hub.Log("BASIC", "CONFIG", "Loaded saved configuration, keybinds & theme from file.")
 	end
 end
 
@@ -414,9 +459,36 @@ end
 _G.MasterHubShutdown = Hub.Shutdown
 
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 2A: UI_SHELL_AND_TABS
+-- MASTER DEV HUB v2.0 | PART 2A: UI_SHELL_AND_THEME_REGISTRY
 -- ============================================================================
 local T = Hub.Theme
+local R = Hub.Refs
+R.Frames = {}
+R.Buttons = {}
+R.Strokes = {}
+R.Inputs = {}
+R.Labels = {}
+
+local function trackFrame(frame, role)
+	if frame and role then
+		table.insert(R.Frames, {obj = frame, role = role})
+	end
+	return frame
+end
+
+local function trackStroke(stroke, role)
+	if stroke and role then
+		table.insert(R.Strokes, {obj = stroke, role = role})
+	end
+	return stroke
+end
+
+local function trackLabel(lbl, role)
+	if lbl and role then
+		table.insert(R.Labels, {obj = lbl, role = role})
+	end
+	return lbl
+end
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "MasterDevHubV2"
@@ -425,13 +497,18 @@ gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = playerGui
 Hub.Gui = gui
 
-function Hub.StyleCard(frame, radius, strokeColor)
+function Hub.StyleCard(frame, radius, strokeColor, bgRole)
 	local c = Instance.new("UICorner", frame)
 	c.CornerRadius = UDim.new(0, radius or 8)
 	local s = Instance.new("UIStroke", frame)
 	s.Color = strokeColor or T.Border
 	s.Thickness = 1
 	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+	if bgRole then
+		trackFrame(frame, bgRole)
+	end
+	trackStroke(s, strokeColor == T.Accent and "accent" or "border")
 	return frame
 end
 
@@ -444,14 +521,114 @@ function Hub.MakeButton(parent, text, bgColor, textColor)
 	btn.TextSize = 11
 	btn.AutoButtonColor = true
 	Hub.StyleCard(btn, 6, T.Border)
+	table.insert(R.Buttons, btn)
 	return btn
+end
+
+Hub.ThemePresets = {
+	LowGlareDark = {
+		BgMain = Color3.fromRGB(19, 21, 27),
+		BgHeader = Color3.fromRGB(25, 28, 36),
+		BgCard = Color3.fromRGB(27, 30, 39),
+		BgInput = Color3.fromRGB(15, 17, 22),
+		BgConsole = Color3.fromRGB(13, 15, 20),
+		Border = Color3.fromRGB(48, 54, 70),
+		Accent = Color3.fromRGB(99, 132, 255),
+		AccentSoft = Color3.fromRGB(42, 54, 92),
+		TextMain = Color3.fromRGB(238, 241, 248),
+		TextSub = Color3.fromRGB(155, 164, 184),
+	},
+	CyberNeon = {
+		BgMain = Color3.fromRGB(12, 16, 24),
+		BgHeader = Color3.fromRGB(17, 23, 34),
+		BgCard = Color3.fromRGB(20, 28, 40),
+		BgInput = Color3.fromRGB(9, 12, 18),
+		BgConsole = Color3.fromRGB(8, 11, 16),
+		Border = Color3.fromRGB(0, 145, 135),
+		Accent = Color3.fromRGB(0, 255, 200),
+		AccentSoft = Color3.fromRGB(0, 70, 60),
+		TextMain = Color3.fromRGB(225, 255, 248),
+		TextSub = Color3.fromRGB(125, 210, 195),
+	},
+}
+
+function Hub.ApplyTheme(presetName, skipSave)
+	if presetName and Hub.ThemePresets[presetName] then
+		Hub.ThemePreset = presetName
+		for k, v in pairs(Hub.ThemePresets[presetName]) do
+			T[k] = v
+		end
+	else
+		Hub.ThemePreset = "Custom"
+	end
+
+	for i = #R.Frames, 1, -1 do
+		local item = R.Frames[i]
+		if item.obj and item.obj.Parent then
+			if T[item.role] then
+				item.obj.BackgroundColor3 = T[item.role]
+			end
+		else
+			table.remove(R.Frames, i)
+		end
+	end
+
+	for i = #R.Strokes, 1, -1 do
+		local item = R.Strokes[i]
+		if item.obj and item.obj.Parent then
+			item.obj.Color = (item.role == "accent") and T.Accent or T.Border
+		else
+			table.remove(R.Strokes, i)
+		end
+	end
+
+	for i = #R.Inputs, 1, -1 do
+		local box = R.Inputs[i]
+		if box and box.Parent then
+			box.BackgroundColor3 = T.BgInput
+			box.TextColor3 = T.TextMain
+		else
+			table.remove(R.Inputs, i)
+		end
+	end
+
+	for i = #R.Labels, 1, -1 do
+		local item = R.Labels[i]
+		if item.obj and item.obj.Parent then
+			item.obj.TextColor3 = T[item.role] or T.TextMain
+		else
+			table.remove(R.Labels, i)
+		end
+	end
+
+	for i = #R.Buttons, 1, -1 do
+		local btn = R.Buttons[i]
+		if btn and btn.Parent then
+			if btn.BackgroundColor3 ~= T.Success and btn.BackgroundColor3 ~= T.Danger and btn.BackgroundColor3 ~= T.Warning then
+				btn.BackgroundColor3 = T.BgCard
+				if btn.TextColor3 ~= Color3.fromRGB(0, 255, 200) then
+					btn.TextColor3 = T.TextMain
+				end
+			end
+		else
+			table.remove(R.Buttons, i)
+		end
+	end
+
+	if Hub.SelectTab then
+		Hub.SelectTab(Hub.ActiveTabName or "ROUND")
+	end
+	if not skipSave then
+		Hub.SaveConfig()
+	end
+	Hub.Log("BASIC", "THEME", "Applied theme: " .. tostring(Hub.ThemePreset))
 end
 
 function Hub.CreateNumberControl(parent, labelText, configKey, minVal, maxVal, onChanged)
 	local row = Instance.new("Frame", parent)
 	row.Size = UDim2.new(1, 0, 0, 30)
 	row.BackgroundColor3 = T.BgCard
-	Hub.StyleCard(row, 6, T.Border)
+	Hub.StyleCard(row, 6, T.Border, "BgCard")
 
 	local lbl = Instance.new("TextLabel", row)
 	lbl.Size = UDim2.new(1, -135, 1, 0)
@@ -462,6 +639,7 @@ function Hub.CreateNumberControl(parent, labelText, configKey, minVal, maxVal, o
 	lbl.Font = Enum.Font.GothamMedium
 	lbl.TextSize = 11
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	trackLabel(lbl, "TextSub")
 
 	local box = Instance.new("TextBox", row)
 	box.Size = UDim2.new(0, 62, 0, 22)
@@ -473,7 +651,8 @@ function Hub.CreateNumberControl(parent, labelText, configKey, minVal, maxVal, o
 	box.Font = Enum.Font.Code
 	box.TextSize = 11
 	box.ClearTextOnFocus = false
-	Hub.StyleCard(box, 5, T.Border)
+	Hub.StyleCard(box, 5, T.Border, "BgInput")
+	table.insert(R.Inputs, box)
 
 	local rst = Hub.MakeButton(row, "RST", T.BgHeader, T.TextSub)
 	rst.Size = UDim2.new(0, 44, 0, 22)
@@ -517,13 +696,13 @@ main.Position = UDim2.new(0.5, -245, 0.5, -215)
 main.BackgroundColor3 = T.BgMain
 main.Active = true
 main.Draggable = true
-Hub.StyleCard(main, 10, T.Border)
+Hub.StyleCard(main, 10, T.Border, "BgMain")
 Hub.MainWindow = main
 
 local header = Instance.new("Frame", main)
 header.Size = UDim2.new(1, 0, 0, 36)
 header.BackgroundColor3 = T.BgHeader
-Hub.StyleCard(header, 10, T.Border)
+Hub.StyleCard(header, 10, T.Border, "BgHeader")
 
 local titleLbl = Instance.new("TextLabel", header)
 titleLbl.Size = UDim2.new(1, -210, 1, 0)
@@ -534,6 +713,7 @@ titleLbl.TextColor3 = T.TextMain
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 12
 titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+trackLabel(titleLbl, "TextMain")
 
 local btnResetAll = Hub.MakeButton(header, "RESET ALL", T.BgCard, T.Warning)
 btnResetAll.Size = UDim2.new(0, 76, 0, 24)
@@ -560,17 +740,17 @@ local dockedHost = Instance.new("Frame", main)
 dockedHost.Size = UDim2.new(1, -20, 0, 224)
 dockedHost.Position = UDim2.new(0, 10, 0, 76)
 dockedHost.BackgroundColor3 = T.BgHeader
-Hub.StyleCard(dockedHost, 8, T.Border)
+Hub.StyleCard(dockedHost, 8, T.Border, "BgHeader")
 
 -- ============================================================================
 -- MASTER DEV HUB v2.0 | PART 2B: TAB_SWITCHER_AND_CONSOLE
 -- ============================================================================
 Hub.Tabs = {}
 Hub.TabButtons = {}
-local activeTabName = "ROUND"
+Hub.ActiveTabName = "ROUND"
 
 function Hub.SelectTab(tabName)
-	activeTabName = tabName
+	Hub.ActiveTabName = tabName
 	for name, data in pairs(Hub.Tabs) do
 		local btn = Hub.TabButtons[name]
 		local isSelected = (name == tabName)
@@ -609,6 +789,7 @@ function Hub.CreateTab(tabName, displayLabel)
 	subTitle.Font = Enum.Font.GothamBold
 	subTitle.TextSize = 11
 	subTitle.TextXAlignment = Enum.TextXAlignment.Left
+	trackLabel(subTitle, "Accent")
 
 	local popBtn = Hub.MakeButton(subBar, "POP OUT", T.BgCard, T.TextSub)
 	popBtn.Size = UDim2.new(0, 72, 0, 22)
@@ -649,7 +830,7 @@ function Hub.CreateTab(tabName, displayLabel)
 			floatWin.BackgroundColor3 = T.BgMain
 			floatWin.Active = true
 			floatWin.Draggable = true
-			Hub.StyleCard(floatWin, 9, T.Accent)
+			Hub.StyleCard(floatWin, 9, T.Accent, "BgMain")
 
 			container.Parent = floatWin
 			container.Visible = true
@@ -661,7 +842,7 @@ function Hub.CreateTab(tabName, displayLabel)
 			popBtn.BackgroundColor3 = T.BgCard
 
 			container.Parent = dockedHost
-			container.Visible = (activeTabName == tabName)
+			container.Visible = (Hub.ActiveTabName == tabName)
 			if tabData.FloatWin then
 				tabData.FloatWin:Destroy()
 				tabData.FloatWin = nil
@@ -691,7 +872,7 @@ local consoleDock = Instance.new("Frame", main)
 consoleDock.Size = UDim2.new(1, -20, 0, 118)
 consoleDock.Position = UDim2.new(0, 10, 0, 306)
 consoleDock.BackgroundColor3 = T.BgConsole
-Hub.StyleCard(consoleDock, 8, T.Border)
+Hub.StyleCard(consoleDock, 8, T.Border, "BgConsole")
 
 local consoleInner = Instance.new("Frame", consoleDock)
 consoleInner.Size = UDim2.new(1, 0, 1, 0)
@@ -710,6 +891,7 @@ cTitle.TextColor3 = T.TextSub
 cTitle.Font = Enum.Font.GothamBold
 cTitle.TextSize = 10
 cTitle.TextXAlignment = Enum.TextXAlignment.Left
+trackLabel(cTitle, "TextSub")
 
 local btnVerbosity = Hub.MakeButton(cHeader, "LOG: DETAILED", T.BgCard, T.Accent)
 btnVerbosity.Size = UDim2.new(0, 102, 0, 20)
@@ -794,7 +976,7 @@ btnPopConsole.MouseButton1Click:Connect(function()
 		consoleFloat.BackgroundColor3 = T.BgConsole
 		consoleFloat.Active = true
 		consoleFloat.Draggable = true
-		Hub.StyleCard(consoleFloat, 9, T.Accent)
+		Hub.StyleCard(consoleFloat, 9, T.Accent, "BgConsole")
 
 		consoleInner.Parent = consoleFloat
 	else
@@ -840,7 +1022,7 @@ Hub.CreateNumberControl(roundScroll, "Shield / LoS Safe Radius (studs)", "SafeRa
 local radarCard = Instance.new("Frame", roundScroll)
 radarCard.Size = UDim2.new(1, 0, 0, 128)
 radarCard.BackgroundColor3 = T.BgInput
-Hub.StyleCard(radarCard, 7, T.Border)
+Hub.StyleCard(radarCard, 7, T.Border, "BgInput")
 
 local radarHdr = Instance.new("TextLabel", radarCard)
 radarHdr.Size = UDim2.new(1, -14, 0, 20)
@@ -851,6 +1033,7 @@ radarHdr.TextColor3 = T.Accent
 radarHdr.Font = Enum.Font.GothamBold
 radarHdr.TextSize = 10
 radarHdr.TextXAlignment = Enum.TextXAlignment.Left
+trackLabel(radarHdr, "Accent")
 
 local radarList = Instance.new("ScrollingFrame", radarCard)
 radarList.Size = UDim2.new(1, -10, 1, -24)
@@ -1135,7 +1318,7 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 				row.Font = Enum.Font.Code
 				row.TextSize = 10
 				row.TextXAlignment = Enum.TextXAlignment.Left
-				Hub.StyleCard(row, 4, T.Border)
+				Hub.StyleCard(row, 4, T.Border, "BgCard")
 				radarRows[ent] = row
 			end
 			local dist = (head and head:IsA("BasePart") and root) and math.floor((head.Position - root.Position).Magnitude) or 0
@@ -1218,7 +1401,7 @@ end
 local itemHeaderCard = Instance.new("Frame", itemsScroll)
 itemHeaderCard.Size = UDim2.new(1, 0, 0, 26)
 itemHeaderCard.BackgroundColor3 = T.BgCard
-Hub.StyleCard(itemHeaderCard, 6, T.Border)
+Hub.StyleCard(itemHeaderCard, 6, T.Border, "BgCard")
 
 local itemCountLbl = Instance.new("TextLabel", itemHeaderCard)
 itemCountLbl.Size = UDim2.new(1, -16, 1, 0)
@@ -1229,6 +1412,7 @@ itemCountLbl.TextColor3 = T.TextMain
 itemCountLbl.Font = Enum.Font.GothamMedium
 itemCountLbl.TextSize = 11
 itemCountLbl.TextXAlignment = Enum.TextXAlignment.Left
+trackLabel(itemCountLbl, "TextMain")
 
 local btnStartGrab = Hub.MakeButton(itemsScroll, "[L] START SAFE GRAB", T.Success, Color3.new(1, 1, 1))
 btnStartGrab.Size = UDim2.new(1, 0, 0, 28)
@@ -1529,7 +1713,7 @@ Hub.Lobby = {
 local lobbyStatusCard = Instance.new("Frame", lobbyScroll)
 lobbyStatusCard.Size = UDim2.new(1, 0, 0, 26)
 lobbyStatusCard.BackgroundColor3 = T.BgCard
-Hub.StyleCard(lobbyStatusCard, 6, T.Border)
+Hub.StyleCard(lobbyStatusCard, 6, T.Border, "BgCard")
 
 local lobbyStatusLbl = Instance.new("TextLabel", lobbyStatusCard)
 lobbyStatusLbl.Size = UDim2.new(1, -16, 1, 0)
@@ -1540,6 +1724,7 @@ lobbyStatusLbl.TextColor3 = T.TextMain
 lobbyStatusLbl.Font = Enum.Font.GothamMedium
 lobbyStatusLbl.TextSize = 11
 lobbyStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+trackLabel(lobbyStatusLbl, "TextMain")
 
 local lRow1 = Instance.new("Frame", lobbyScroll)
 lRow1.Size = UDim2.new(1, 0, 0, 28)
@@ -1999,7 +2184,7 @@ local playersScroll = Hub.TabScrolls.PLAYERS
 local pHeaderCard = Instance.new("Frame", playersScroll)
 pHeaderCard.Size = UDim2.new(1, 0, 0, 26)
 pHeaderCard.BackgroundColor3 = T.BgCard
-Hub.StyleCard(pHeaderCard, 6, T.Border)
+Hub.StyleCard(pHeaderCard, 6, T.Border, "BgCard")
 
 local pHeaderLbl = Instance.new("TextLabel", pHeaderCard)
 pHeaderLbl.Size = UDim2.new(1, -16, 1, 0)
@@ -2010,6 +2195,7 @@ pHeaderLbl.TextColor3 = T.Accent
 pHeaderLbl.Font = Enum.Font.GothamBold
 pHeaderLbl.TextSize = 10
 pHeaderLbl.TextXAlignment = Enum.TextXAlignment.Left
+trackLabel(pHeaderLbl, "Accent")
 
 local playerListContainer = Instance.new("Frame", playersScroll)
 playerListContainer.Size = UDim2.new(1, 0, 0, 0)
@@ -2040,7 +2226,7 @@ local function refreshPlayerList()
 				local holder = Instance.new("Frame", playerListContainer)
 				holder.Size = UDim2.new(1, 0, 0, 48)
 				holder.BackgroundColor3 = T.BgCard
-				Hub.StyleCard(holder, 6, T.Border)
+				Hub.StyleCard(holder, 6, T.Border, "BgCard")
 
 				local nameLbl = Instance.new("TextLabel", holder)
 				nameLbl.Size = UDim2.new(0.6, -10, 0, 20)
@@ -2051,6 +2237,7 @@ local function refreshPlayerList()
 				nameLbl.Font = Enum.Font.GothamBold
 				nameLbl.TextSize = 10
 				nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+				trackLabel(nameLbl, "TextMain")
 
 				local infoLbl = Instance.new("TextLabel", holder)
 				infoLbl.Size = UDim2.new(0.6, -10, 0, 20)
@@ -2061,6 +2248,7 @@ local function refreshPlayerList()
 				infoLbl.Font = Enum.Font.Code
 				infoLbl.TextSize = 9
 				infoLbl.TextXAlignment = Enum.TextXAlignment.Left
+				trackLabel(infoLbl, "TextSub")
 
 				local specBtn = Hub.MakeButton(holder, "SPECTATE", T.BgHeader, T.TextSub)
 				specBtn.Size = UDim2.new(0, 68, 0, 22)
@@ -2180,7 +2368,7 @@ local btnEscToggle = Hub.MakeButton(bGrid, "Esc Inv Guard: ON", T.Success, Color
 local fxCard = Instance.new("Frame", boostScroll)
 fxCard.Size = UDim2.new(1, 0, 0, 84)
 fxCard.BackgroundColor3 = T.BgInput
-Hub.StyleCard(fxCard, 7, T.Border)
+Hub.StyleCard(fxCard, 7, T.Border, "BgInput")
 
 local fxTitle = Instance.new("TextLabel", fxCard)
 fxTitle.Size = UDim2.new(1, -14, 0, 20)
@@ -2203,6 +2391,7 @@ fxBody.TextSize = 10
 fxBody.TextWrapped = true
 fxBody.TextXAlignment = Enum.TextXAlignment.Left
 fxBody.TextYAlignment = Enum.TextYAlignment.Top
+trackLabel(fxBody, "TextSub")
 
 local function syncBoostButtons()
 	btnSpdToggle.Text = "[I] Speed Boost: " .. (Hub.Boost.SpeedOn and "ON" or "OFF")
@@ -2352,46 +2541,82 @@ end))
 local guideScroll = Hub.TabScrolls.GUIDE
 
 local themeCard = Instance.new("Frame", guideScroll)
-themeCard.Size = UDim2.new(1, 0, 0, 64)
+themeCard.Size = UDim2.new(1, 0, 0, 118)
 themeCard.BackgroundColor3 = T.BgCard
-Hub.StyleCard(themeCard, 6, T.Border)
+Hub.StyleCard(themeCard, 6, T.Border, "BgCard")
 
 local themeLbl = Instance.new("TextLabel", themeCard)
-themeLbl.Size = UDim2.new(1, -16, 0, 20)
+themeLbl.Size = UDim2.new(1, -16, 0, 18)
 themeLbl.Position = UDim2.new(0, 8, 0, 4)
 themeLbl.BackgroundTransparency = 1
-themeLbl.Text = "THEME PALETTE PRESETS"
+themeLbl.Text = "THEME CUSTOMIZER (PRESETS + RGB)"
 themeLbl.TextColor3 = T.Accent
 themeLbl.Font = Enum.Font.GothamBold
 themeLbl.TextSize = 10
 themeLbl.TextXAlignment = Enum.TextXAlignment.Left
+trackLabel(themeLbl, "Accent")
 
 local btnThemeDefault = Hub.MakeButton(themeCard, "Low-Glare Dark", T.BgInput, T.TextMain)
-btnThemeDefault.Size = UDim2.new(0.48, -4, 0, 24)
-btnThemeDefault.Position = UDim2.new(0, 8, 0, 32)
+btnThemeDefault.Size = UDim2.new(0.48, -4, 0, 22)
+btnThemeDefault.Position = UDim2.new(0, 8, 0, 24)
 btnThemeDefault.TextSize = 10
 
 local btnThemeNeon = Hub.MakeButton(themeCard, "Cyber Neon", T.BgInput, Color3.fromRGB(0, 255, 200))
-btnThemeNeon.Size = UDim2.new(0.48, -4, 0, 24)
-btnThemeNeon.Position = UDim2.new(0.52, 0, 0, 32)
+btnThemeNeon.Size = UDim2.new(0.48, -4, 0, 22)
+btnThemeNeon.Position = UDim2.new(0.52, 0, 0, 24)
 btnThemeNeon.TextSize = 10
 
 btnThemeDefault.MouseButton1Click:Connect(function()
-	T.Accent = Color3.fromRGB(99, 132, 255)
-	T.AccentSoft = Color3.fromRGB(42, 54, 92)
-	Hub.Log("BASIC", "THEME", "Applied Low-Glare Dark theme palette.")
+	Hub.ApplyTheme("LowGlareDark")
 end)
 
 btnThemeNeon.MouseButton1Click:Connect(function()
-	T.Accent = Color3.fromRGB(0, 255, 200)
-	T.AccentSoft = Color3.fromRGB(0, 70, 60)
-	Hub.Log("BASIC", "THEME", "Applied Cyber Neon theme palette.")
+	Hub.ApplyTheme("CyberNeon")
+end)
+
+local function makeRgbInput(yPos, placeholder, onParsed)
+	local box = Instance.new("TextBox", themeCard)
+	box.Size = UDim2.new(1, -16, 0, 20)
+	box.Position = UDim2.new(0, 8, 0, yPos)
+	box.BackgroundColor3 = T.BgInput
+	box.PlaceholderText = placeholder
+	box.Text = ""
+	box.TextColor3 = T.TextMain
+	box.Font = Enum.Font.Code
+	box.TextSize = 10
+	box.ClearTextOnFocus = false
+	Hub.StyleCard(box, 5, T.Border, "BgInput")
+	table.insert(R.Inputs, box)
+
+	box.FocusLost:Connect(function()
+		local r, g, b = box.Text:match("^%s*(%d+)%s*,%s*(%d+)%s*,%s*(%d+)%s*$")
+		r, g, b = tonumber(r), tonumber(g), tonumber(b)
+		if r and g and b then
+			local col = Color3.fromRGB(math.clamp(r, 0, 255), math.clamp(g, 0, 255), math.clamp(b, 0, 255))
+			onParsed(col, r, g, b)
+			Hub.ApplyTheme("Custom")
+		end
+	end)
+	return box
+end
+
+makeRgbInput(50, "Accent RGB (e.g. 99, 132, 255)", function(col, r, g, b)
+	T.Accent = col
+	T.AccentSoft = Color3.fromRGB(math.clamp(r * 0.35, 0, 255), math.clamp(g * 0.35, 0, 255), math.clamp(b * 0.35, 0, 255))
+end)
+
+makeRgbInput(72, "Main BG RGB (e.g. 19, 21, 27)", function(col)
+	T.BgMain = col
+end)
+
+makeRgbInput(94, "Card BG RGB (e.g. 27, 30, 39)", function(col)
+	T.BgCard = col
 end)
 
 local kbHeaderCard = Instance.new("Frame", guideScroll)
 kbHeaderCard.Size = UDim2.new(1, 0, 0, 24)
 kbHeaderCard.BackgroundColor3 = T.BgCard
-Hub.StyleCard(kbHeaderCard, 6, T.Border)
+Hub.StyleCard(kbHeaderCard, 6, T.Border, "BgCard")
 
 local kbHeaderLbl = Instance.new("TextLabel", kbHeaderCard)
 kbHeaderLbl.Size = UDim2.new(1, -16, 1, 0)
@@ -2402,6 +2627,7 @@ kbHeaderLbl.TextColor3 = T.Accent
 kbHeaderLbl.Font = Enum.Font.GothamBold
 kbHeaderLbl.TextSize = 10
 kbHeaderLbl.TextXAlignment = Enum.TextXAlignment.Left
+trackLabel(kbHeaderLbl, "Accent")
 
 local keybindsContainer = Instance.new("Frame", guideScroll)
 keybindsContainer.Size = UDim2.new(1, 0, 0, 0)
@@ -2446,6 +2672,7 @@ for _, info in safeIpairs(keybindLabels) do
 	lbl.Font = Enum.Font.GothamMedium
 	lbl.TextSize = 10
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	trackLabel(lbl, "TextSub")
 
 	local btn = Hub.MakeButton(row, tostring(Hub.Keybinds[info.name].Name), T.BgCard, T.TextMain)
 	btn.Size = UDim2.new(0.4, 0, 1, 0)
@@ -2517,4 +2744,7 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gp)
 	end
 end))
 
-Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 fully loaded with safe iteration guards!")
+-- Apply saved/loaded theme once all UI elements exist
+Hub.ApplyTheme(Hub.ThemePreset, true)
+
+Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 assembled with Hub.Refs dynamic theme & persistence!")
