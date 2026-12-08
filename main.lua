@@ -196,7 +196,6 @@ function Hub.SmoothTeleport(char, targetCF, duration)
 	
 	duration = duration or 0.35
 	Hub.UnfreezeCharacter(char)
-	
 	root.Anchored = true
 	
 	local cfVal = Instance.new("CFrameValue")
@@ -547,7 +546,7 @@ tabBar.BackgroundTransparency = 1
 
 local tabLayout = Instance.new("UIListLayout", tabBar)
 tabLayout.FillDirection = Enum.FillDirection.Horizontal
-tabLayout.Padding = UDim.new(0, 6)
+tabLayout.Padding = UDim.new(0, 4)
 
 local dockedHost = Instance.new("Frame", main)
 dockedHost.Size = UDim2.new(1, -20, 0, 224)
@@ -579,8 +578,8 @@ end
 
 function Hub.CreateTab(tabName, displayLabel)
 	local tabBtn = Hub.MakeButton(tabBar, displayLabel, T.BgCard, T.TextSub)
-	tabBtn.Size = UDim2.new(0.2, -5, 1, 0)
-	tabBtn.TextSize = 10
+	tabBtn.Size = UDim2.new(0.166, -4, 1, 0)
+	tabBtn.TextSize = 9
 	Hub.TabButtons[tabName] = tabBtn
 
 	local container = Instance.new("Frame", dockedHost)
@@ -674,7 +673,8 @@ Hub.TabScrolls = {
 	ROUND = Hub.CreateTab("ROUND", "ROUND"),
 	ITEMS = Hub.CreateTab("ITEMS", "ITEMS"),
 	LOBBY = Hub.CreateTab("LOBBY", "LOBBY"),
-	BOOST = Hub.CreateTab("BOOST", "BOOST / FX"),
+	PLAYERS = Hub.CreateTab("PLAYERS", "PLAYERS"),
+	BOOST = Hub.CreateTab("BOOST", "BOOST"),
 	GUIDE = Hub.CreateTab("GUIDE", "GUIDE"),
 }
 Hub.SelectTab("ROUND")
@@ -898,7 +898,7 @@ function Hub.Round.ToggleRadar()
 end
 
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 3B: ROUND_LOGIC_AND_RADAR_LOOP (WITH STEP 3 THROTTLE)
+-- MASTER DEV HUB v2.0 | PART 3B: ROUND_LOGIC_AND_RADAR_LOOP (REWORKED SHIELD)
 -- ============================================================================
 local function checkEntityLoS(ent, char, root)
 	if not (ent and char and root) then return false end
@@ -1040,7 +1040,6 @@ btnShield.MouseButton1Click:Connect(Hub.Round.ToggleShield)
 btnBtnESP.MouseButton1Click:Connect(Hub.Round.ToggleButtonESP)
 btnAutoBtn.MouseButton1Click:Connect(Hub.Round.ToggleAutoButtons)
 
--- Step 3: DeltaTime Accumulator for Throttling Radar & ESP Refresh Rates (~5 updates per second)
 local radarThrottle = 0
 Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	if not Hub.Alive then return end
@@ -1048,14 +1047,17 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	local char = player.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 
+	-- REWORKED CLIENT-SIDE REPULSION SHIELD (Pushes player away from entities smoothly)
 	if Hub.Round.ShieldOn and entitiesFolder and root then
 		local pushRadius = Hub.Config.SafeRadius or 20
 		for _, ent in ipairs(entitiesFolder:GetChildren()) do
 			local entRoot = ent:IsA("Model") and (ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart) or ent
 			if entRoot and entRoot:IsA("BasePart") then
-				local diff = entRoot.Position - root.Position
-				if diff.Magnitude > 0.1 and diff.Magnitude <= pushRadius then
-					entRoot.CFrame = entRoot.CFrame + (diff.Unit * (pushRadius - diff.Magnitude + 1.5))
+				local diff = root.Position - entRoot.Position
+				local mag = diff.Magnitude
+				if mag > 0.1 and mag <= pushRadius then
+					local pushDir = Vector3.new(diff.X, 0, diff.Z).Unit
+					root.AssemblyLinearVelocity = (pushDir * 40) + Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
 				end
 			end
 		end
@@ -1507,7 +1509,7 @@ Hub.SafeSpawn("ItemsRefreshLoop", function()
 end)
 
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 5A: LOBBY_AUTO_DIGGER
+-- MASTER DEV HUB v2.0 | PART 5: LOBBY_AND_PLAYERS_MODULES
 -- ============================================================================
 local lobbyScroll = Hub.TabScrolls.LOBBY
 Hub.Lobby = {
@@ -1752,9 +1754,7 @@ function Hub.Lobby.ToggleAutoDig()
 end
 btnAutoDig.MouseButton1Click:Connect(Hub.Lobby.ToggleAutoDig)
 
--- ============================================================================
--- MASTER DEV HUB v2.0 | PART 5B: LOBBY_CAT_QUEST_CYCLE
--- ============================================================================
+-- CAT QUEST CYCLE
 local COUNTER_STAND_POS = Vector3.new(98.7, 35.5, 62.5)
 local CAT_COOLDOWN_SEC = 605
 local nextCatReadyTime = 0
@@ -1779,16 +1779,6 @@ local function closeCatDialog()
 	Hub.UnfreezeCharacter(player.Character)
 end
 
-Hub.AddConn(TextChatService.MessageReceived:Connect(function(msg)
-	if not Hub.Alive or not Hub.Lobby.AutoCatOn then return end
-	if not msg.TextSource then
-		local txt = (msg.Text or ""):lower()
-		if string.find(txt, "kitty") or string.find(txt, "reward") then
-			Hub.Log("BASIC", "CatCycle", "Reward confirmed: " .. (msg.Text:gsub("<[^>]+>", "")))
-		end
-	end
-end))
-
 local function interactWithCatDummy(mode)
 	local char = player.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -1797,10 +1787,7 @@ local function interactWithCatDummy(mode)
 	local head = catDummy and catDummy:FindFirstChild("Head")
 	local prompt = head and (head:FindFirstChild("DialogPrompt") or head:FindFirstChildOfClass("ProximityPrompt"))
 
-	if not (root and head and prompt) then
-		Hub.Log("ERROR", "CatCycle", "Workspace.NPCs['Cat Dummy'].Head.DialogPrompt not found!")
-		return "ERROR"
-	end
+	if not (root and head and prompt) then return "ERROR" end
 
 	closeCatDialog()
 	task.wait(0.2)
@@ -1827,7 +1814,6 @@ local function interactWithCatDummy(mode)
 					task.wait(0.35)
 					local txt = child.Text:lower()
 					if mode == "ACCEPT" and string.find(txt, "drink") then
-						Hub.Log("DETAILED", "CatCycle", "Accepting quest: " .. child.Text)
 						clickGuiBtn(child)
 						task.wait(1.0)
 						closeCatDialog()
@@ -1894,14 +1880,7 @@ local function runCatCycleLoop()
 		if #activeCats == 0 then
 			local remaining = math.ceil(nextCatReadyTime - os.clock())
 			if remaining > 0 then
-				local lastMin = -1
 				while Hub.Alive and Hub.Lobby.AutoCatOn and os.clock() < nextCatReadyTime do
-					local secs = math.ceil(nextCatReadyTime - os.clock())
-					local mins = math.ceil(secs / 60)
-					if mins ~= lastMin then
-						lastMin = mins
-						Hub.Log("DETAILED", "CatCycle", string.format("Cooldown: %dm left (%ds)...", mins, secs))
-					end
 					task.wait(1)
 				end
 				if not (Hub.Alive and Hub.Lobby.AutoCatOn) then break end
@@ -1909,7 +1888,6 @@ local function runCatCycleLoop()
 		end
 
 		if Hub.LobbyLock ~= nil and Hub.LobbyLock ~= "CATS" then
-			Hub.Log("DEBUG", "CatCycle", "Waiting for Auto-Dig batch to finish before cat run...")
 			task.wait(1)
 			continue
 		end
@@ -1922,7 +1900,6 @@ local function runCatCycleLoop()
 
 		activeCats = getActiveCats(root.Position, collectedSpots)
 		if #activeCats == 0 then
-			Hub.Log("DETAILED", "CatCycle", "Talking to Cat Dummy at counter...")
 			interactWithCatDummy("ACCEPT")
 			task.wait(0.6)
 			activeCats = getActiveCats(root.Position, collectedSpots)
@@ -1933,13 +1910,11 @@ local function runCatCycleLoop()
 				task.wait(0.15)
 				Hub.SafeTeleport(char, startCF)
 				Hub.RestoreCamera(startCamCF)
-				Hub.Log("BASIC", "CatCycle", "Quest on 10m cooldown. Timer saved.")
 				if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
 				continue
 			end
 		end
 
-		Hub.Log("BASIC", "CatCycle", string.format("Found %d cats! Retrieving...", #activeCats))
 		camera.CameraType = Enum.CameraType.Scriptable
 		local retrieved = 0
 
@@ -1964,12 +1939,10 @@ local function runCatCycleLoop()
 
 			collectedSpots[target.spot] = true
 			retrieved += 1
-			Hub.Log("DETAILED", "CatCycle", string.format("Collected cat %d/5", retrieved))
 			task.wait(0.3)
 		end
 
 		if Hub.Alive and Hub.Lobby.AutoCatOn and retrieved > 0 then
-			Hub.Log("DETAILED", "CatCycle", "Turning in 5/5 cats to Cat Dummy...")
 			interactWithCatDummy("TURNIN")
 			nextCatReadyTime = os.clock() + CAT_COOLDOWN_SEC
 			task.wait(0.6)
@@ -1979,7 +1952,6 @@ local function runCatCycleLoop()
 		task.wait(0.2)
 		Hub.SafeTeleport(char, startCF)
 		Hub.RestoreCamera(startCamCF)
-		Hub.Log("BASIC", "CatCycle", "Returned to start! Cooldown timer saved (10m).")
 
 		if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
 		lobbyStatusLbl.Text = string.format("Lobby Lock: IDLE | Digs: %d", player:GetAttribute("Digs") or 0)
@@ -1992,7 +1964,6 @@ function Hub.Lobby.ToggleAutoCat()
 	Hub.Lobby.AutoCatOn = not Hub.Lobby.AutoCatOn
 	btnAutoCat.Text = "[K] Cat Quest Cycle: " .. (Hub.Lobby.AutoCatOn and "ON" or "OFF")
 	btnAutoCat.BackgroundColor3 = Hub.Lobby.AutoCatOn and T.Success or T.BgCard
-	Hub.Log("BASIC", "LOBBY", "Cat Quest Cycle: " .. (Hub.Lobby.AutoCatOn and "ON" or "OFF"))
 	if Hub.Lobby.AutoCatOn then
 		Hub.SafeSpawn("CatCycle", runCatCycleLoop)
 	else
@@ -2009,6 +1980,139 @@ btnSyncBoth.MouseButton1Click:Connect(function()
 	btnSyncBoth.Text = targetState and "STOP BOTH LOBBY AUTOMATIONS" or "START BOTH (NON-CLASHING TURN-TAKING)"
 	btnSyncBoth.BackgroundColor3 = targetState and T.Danger or T.AccentSoft
 end)
+
+-- ============================================================================
+-- MASTER DEV HUB v2.0 | PART 5.5: PLAYERS_SPECTATOR_AND_STATS_MODULE
+-- ============================================================================
+local playersScroll = Hub.TabScrolls.PLAYERS
+local pHeaderCard = Instance.new("Frame", playersScroll)
+pHeaderCard.Size = UDim2.new(1, 0, 0, 26)
+pHeaderCard.BackgroundColor3 = T.BgCard
+Hub.StyleCard(pHeaderCard, 6, T.Border)
+
+local pHeaderLbl = Instance.new("TextLabel", pHeaderCard)
+pHeaderLbl.Size = UDim2.new(1, -16, 1, 0)
+pHeaderLbl.Position = UDim2.new(0, 8, 0, 0)
+pHeaderLbl.BackgroundTransparency = 1
+pHeaderLbl.Text = "SERVER PLAYERS & STATS VIEWER"
+pHeaderLbl.TextColor3 = T.Accent
+pHeaderLbl.Font = Enum.Font.GothamBold
+pHeaderLbl.TextSize = 10
+pHeaderLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local playerListContainer = Instance.new("Frame", playersScroll)
+playerListContainer.Size = UDim2.new(1, 0, 0, 0)
+playerListContainer.AutomaticSize = Enum.AutomaticSize.Y
+playerListContainer.BackgroundTransparency = 1
+Instance.new("UIListLayout", playerListContainer).Padding = UDim.new(0, 5)
+
+local spectatorTarget = nil
+local playerRows = {}
+
+local function refreshPlayerList()
+	for p, row in pairs(playerRows) do
+		if not p or not p.Parent then
+			row.holder:Destroy()
+			playerRows[p] = nil
+		end
+	end
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= player then
+			local row = playerRows[p]
+			if not row then
+				local holder = Instance.new("Frame", playerListContainer)
+				holder.Size = UDim2.new(1, 0, 0, 48)
+				holder.BackgroundColor3 = T.BgCard
+				Hub.StyleCard(holder, 6, T.Border)
+
+				local nameLbl = Instance.new("TextLabel", holder)
+				nameLbl.Size = UDim2.new(0.6, -10, 0, 20)
+				nameLbl.Position = UDim2.new(0, 8, 0, 4)
+				nameLbl.BackgroundTransparency = 1
+				nameLbl.Text = p.Name .. " (" .. p.DisplayName .. ")"
+				nameLbl.TextColor3 = T.TextMain
+				nameLbl.Font = Enum.Font.GothamBold
+				nameLbl.TextSize = 10
+				nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+				local infoLbl = Instance.new("TextLabel", holder)
+				infoLbl.Size = UDim2.new(0.6, -10, 0, 20)
+				infoLbl.Position = UDim2.new(0, 8, 0, 24)
+				infoLbl.BackgroundTransparency = 1
+				infoLbl.Text = "HP: ? | Items: ?"
+				infoLbl.TextColor3 = T.TextSub
+				infoLbl.Font = Enum.Font.Code
+				infoLbl.TextSize = 9
+				infoLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+				local specBtn = Hub.MakeButton(holder, "SPECTATE", T.BgHeader, T.TextSub)
+				specBtn.Size = UDim2.new(0, 68, 0, 22)
+				specBtn.Position = UDim2.new(1, -74, 0.5, -11)
+				specBtn.TextSize = 9
+
+				row = {holder = holder, infoLbl = infoLbl, specBtn = specBtn}
+				playerRows[p] = row
+
+				specBtn.MouseButton1Click:Connect(function()
+					if spectatorTarget == p then
+						spectatorTarget = nil
+						specBtn.Text = "SPECTATE"
+						specBtn.BackgroundColor3 = T.BgHeader
+						Hub.RestoreCamera(nil)
+						Hub.Log("BASIC", "PLAYERS", "Stopped spectating " .. p.Name)
+					else
+						spectatorTarget = p
+						for otherP, otherRow in pairs(playerRows) do
+							otherRow.specBtn.Text = "SPECTATE"
+							otherRow.specBtn.BackgroundColor3 = T.BgHeader
+						end
+						specBtn.Text = "UNSPECTATE"
+						specBtn.BackgroundColor3 = T.Danger
+						Hub.Log("BASIC", "PLAYERS", "Now spectating " .. p.Name)
+					end
+				end)
+			end
+
+			-- Update live stats & item inventory scan
+			local char = p.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local hp = hum and math.floor(hum.Health) or 0
+			local maxHp = hum and math.floor(hum.MaxHealth) or 100
+
+			local itemsList = {}
+			for _, item in ipairs(p.Backpack:GetChildren()) do
+				table.insert(itemsList, item.Name)
+			end
+			if char then
+				for _, item in ipairs(char:GetChildren()) do
+					if item:IsA("Tool") then table.insert(itemsList, item.Name) end
+				end
+			end
+			local itemsStr = #itemsList > 0 and table.concat(itemsList, ", ") else "None"
+			row.infoLbl.Text = string.format("HP: %d/%d | Items: %s", hp, maxHp, itemsStr)
+		end
+	end
+end
+
+Hub.SafeSpawn("PlayerListLoop", function()
+	while Hub.Alive do
+		refreshPlayerList()
+		task.wait(1)
+	end
+end)
+
+Hub.AddConn(RunService.RenderStepped:Connect(function()
+	if spectatorTarget and spectatorTarget.Character then
+		local char = spectatorTarget.Character
+		local head = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+		if head then
+			camera.CameraType = Enum.CameraType.Scriptable
+			camera.CFrame = head.CFrame + Vector3.new(0, 5, 8)
+			camera.CFrame = CFrame.lookAt(camera.CFrame.Position, head.Position)
+		end
+	end
+end))
 
 -- ============================================================================
 -- MASTER DEV HUB v2.0 | PART 6: MODULE_BOOSTERS_AND_FX
@@ -2112,14 +2216,12 @@ function Hub.Boost.ToggleVitals()
 	Hub.Boost.ZeroFearOn = nextVal
 	if not nextVal then player:SetAttribute("StaminaRegen", Hub.Defaults.StaminaRegen) end
 	syncBoostButtons()
-	Hub.Log("DETAILED", "BOOST", "Vital Locks (Stamina/Battery/Fear): " .. (nextVal and "ON" or "OFF"))
 end
 
 function Hub.Boost.ToggleVision()
 	Hub.Boost.ClearVisOn = not Hub.Boost.ClearVisOn
 	if not Hub.Boost.ClearVisOn then player:SetAttribute("VisionEffective", 1) end
 	syncBoostButtons()
-	Hub.Log("DETAILED", "BOOST", "Clear Vision (No-Fog): " .. (Hub.Boost.ClearVisOn and "ON" or "OFF"))
 end
 
 btnSpdToggle.MouseButton1Click:Connect(Hub.Boost.ToggleSpeed)
@@ -2213,10 +2315,49 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 end))
 
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 7 OF 7: MODULE_GUIDE_AND_KEYBINDS
+-- MASTER DEV HUB v2.0 | PART 7: MODULE_GUIDE_THEME_AND_KEYBINDS
 -- ============================================================================
 local guideScroll = Hub.TabScrolls.GUIDE
 
+-- THEME CUSTOMIZER CARD
+local themeCard = Instance.new("Frame", guideScroll)
+themeCard.Size = UDim2.new(1, 0, 0, 64)
+themeCard.BackgroundColor3 = T.BgCard
+Hub.StyleCard(themeCard, 6, T.Border)
+
+local themeLbl = Instance.new("TextLabel", themeCard)
+themeLbl.Size = UDim2.new(1, -16, 0, 20)
+themeLbl.Position = UDim2.new(0, 8, 0, 4)
+themeLbl.BackgroundTransparency = 1
+themeLbl.Text = "THEME PALETTE PRESETS"
+themeLbl.TextColor3 = T.Accent
+themeLbl.Font = Enum.Font.GothamBold
+themeLbl.TextSize = 10
+themeLbl.TextXAlignment = Enum.TextXAlignment.Left
+
+local btnThemeDefault = Hub.MakeButton(themeCard, "Low-Glare Dark", T.BgInput, T.TextMain)
+btnThemeDefault.Size = UDim2.new(0.48, -4, 0, 24)
+btnThemeDefault.Position = UDim2.new(0, 8, 0, 32)
+btnThemeDefault.TextSize = 10
+
+local btnThemeNeon = Hub.MakeButton(themeCard, "Cyber Neon", T.BgInput, Color3.fromRGB(0, 255, 200))
+btnThemeNeon.Size = UDim2.new(0.48, -4, 0, 24)
+btnThemeNeon.Position = UDim2.new(0.52, 0, 0, 32)
+btnThemeNeon.TextSize = 10
+
+btnThemeDefault.MouseButton1Click:Connect(function()
+	T.Accent = Color3.fromRGB(99, 132, 255)
+	T.AccentSoft = Color3.fromRGB(42, 54, 92)
+	Hub.Log("BASIC", "THEME", "Applied Low-Glare Dark theme palette.")
+end)
+
+btnThemeNeon.MouseButton1Click:Connect(function()
+	T.Accent = Color3.fromRGB(0, 255, 200)
+	T.AccentSoft = Color3.fromRGB(0, 70, 60)
+	Hub.Log("BASIC", "THEME", "Applied Cyber Neon theme palette.")
+end)
+
+-- KEYBINDS CARD
 local kbHeaderCard = Instance.new("Frame", guideScroll)
 kbHeaderCard.Size = UDim2.new(1, 0, 0, 24)
 kbHeaderCard.BackgroundColor3 = T.BgCard
@@ -2257,11 +2398,7 @@ local keybindLabels = {
 	{name = "Shutdown", label = "Shutdown / Unload Hub"},
 }
 
-for _, kb in ipairs(keybindsContainer:GetChildren()) do
-	if kb:IsA("Frame") then kb:Destroy() end
-end
-
-for _, info in ipairs(keybindLabels) do
+for _, info in ipairs(keybindlabels) do
 	local row = Instance.new("Frame", keybindsContainer)
 	row.Size = UDim2.new(1, 0, 0, 26)
 	row.BackgroundTransparency = 1
@@ -2346,4 +2483,4 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gp)
 	end
 end))
 
-Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 fully loaded & throttled!")
+Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 fully loaded with Spectator, Theme & Shield Rework!")
