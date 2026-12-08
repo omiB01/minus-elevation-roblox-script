@@ -13,10 +13,18 @@ local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 local TextChatService = game:GetService("TextChatService")
+local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 local camera = Workspace.CurrentCamera
+
+local function safeIpairs(tbl)
+	if type(tbl) == "table" then
+		return ipairs(tbl)
+	end
+	return function() return nil end
+end
 
 local Hub = {
 	Alive = true,
@@ -127,7 +135,9 @@ function Hub.SafeSpawn(moduleName, fn)
 end
 
 function Hub.AddConn(conn)
-	table.insert(Hub.Connections, conn)
+	if conn then
+		table.insert(Hub.Connections, conn)
+	end
 	return conn
 end
 
@@ -168,7 +178,7 @@ function Hub.UnfreezeCharacter(char)
 			hum.WalkSpeed = player:GetAttribute("WalkSpeed") or 16
 		end
 	end
-	for _, part in ipairs(char:GetDescendants()) do
+	for _, part in safeIpairs(char:GetDescendants()) do
 		if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
 			part.LocalTransparencyModifier = 0
 			part.Transparency = 0
@@ -188,47 +198,45 @@ function Hub.SafeTeleport(char, targetCF)
 	char:PivotTo(targetCF)
 end
 
-local TweenService = game:GetService("TweenService")
-
 function Hub.SmoothTeleport(char, targetCF, duration)
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	if not (char and root) then return end
-	
+
 	duration = duration or 0.35
 	Hub.UnfreezeCharacter(char)
 	root.Anchored = true
-	
+
 	local cfVal = Instance.new("CFrameValue")
 	cfVal.Value = char:GetPivot()
-	
+
 	local conn = cfVal.Changed:Connect(function(newCF)
 		if char and char.Parent then
 			char:PivotTo(newCF)
 		end
 	end)
-	
+
 	local tweenInfo = TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 	local tween = TweenService:Create(cfVal, tweenInfo, {Value = targetCF})
-	
+
 	tween:Play()
 	tween.Completed:Wait()
-	
+
 	conn:Disconnect()
 	cfVal:Destroy()
-	
+
 	root.Anchored = false
 	Hub.UnfreezeCharacter(char)
 	char:PivotTo(targetCF)
 end
 
--- Phase 6: Event-Driven Workspace Cache
+-- Event-Driven Workspace Cache
 Hub.Cache = {
 	Prompts = {},
 	Entities = {},
 }
 
 local function trackDescendant(obj)
-	if not Hub.Alive then return end
+	if not Hub.Alive or not obj then return end
 	if obj:IsA("ProximityPrompt") then
 		Hub.Cache.Prompts[obj] = true
 	elseif obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid") and obj ~= player.Character then
@@ -242,7 +250,7 @@ local function untrackDescendant(obj)
 end
 
 task.spawn(function()
-	for _, obj in ipairs(Workspace:GetDescendants()) do
+	for _, obj in safeIpairs(Workspace:GetDescendants()) do
 		trackDescendant(obj)
 	end
 end)
@@ -293,7 +301,7 @@ function Hub.IsPositionSafe(checkPos, ignoreObj)
 	if not entities then return true end
 	local radius = Hub.Config.SafeRadius or 20
 
-	for _, ent in ipairs(entities:GetChildren()) do
+	for _, ent in safeIpairs(entities:GetChildren()) do
 		local eye = ent:IsA("Model") and (ent:FindFirstChild("Head") or ent.PrimaryPart or ent:FindFirstChild("HumanoidRootPart")) or ent
 		if eye and eye:IsA("BasePart") then
 			local toPos = checkPos - eye.Position
@@ -315,7 +323,7 @@ function Hub.ResetAllStats()
 	for k, v in pairs(Hub.Defaults) do
 		Hub.Config[k] = v
 	end
-	for _, resetFn in ipairs(Hub.ResetCallbacks) do
+	for _, resetFn in safeIpairs(Hub.ResetCallbacks) do
 		pcall(resetFn)
 	end
 	Hub.Log("BASIC", "SYSTEM", "All stats & modifiers reset to game defaults.")
@@ -332,11 +340,11 @@ function Hub.SaveConfig()
 	for name, key in pairs(Hub.Keybinds) do
 		saveData.Keybinds[name] = key.Name
 	end
-	
+
 	local success, encoded = pcall(function()
 		return game:GetService("HttpService"):JSONEncode(saveData)
 	end)
-	
+
 	if success then
 		pcall(writefile, CONFIG_FILE, encoded)
 		Hub.Log("DETAILED", "CONFIG", "Saved configuration & keybinds to file.")
@@ -346,14 +354,14 @@ end
 function Hub.LoadConfig()
 	if typeof(readfile) ~= "function" or typeof(isfile) ~= "function" then return end
 	if not isfile(CONFIG_FILE) then return end
-	
+
 	local success, raw = pcall(readfile, CONFIG_FILE)
 	if not success or not raw then return end
-	
+
 	local decodedSuccess, decoded = pcall(function()
 		return game:GetService("HttpService"):JSONDecode(raw)
 	end)
-	
+
 	if decodedSuccess and decoded then
 		if decoded.Config then
 			for k, v in pairs(decoded.Config) do
@@ -381,11 +389,11 @@ function Hub.Shutdown()
 	Hub.Alive = false
 	Hub.LobbyLock = nil
 
-	for _, fn in ipairs(Hub.CleanupCallbacks) do
+	for _, fn in safeIpairs(Hub.CleanupCallbacks) do
 		pcall(fn)
 	end
-	for _, conn in ipairs(Hub.Connections) do
-		if conn.Connected then conn:Disconnect() end
+	for _, conn in safeIpairs(Hub.Connections) do
+		if conn and conn.Connected then conn:Disconnect() end
 	end
 	table.clear(Hub.Connections)
 
@@ -731,11 +739,11 @@ local cList = Instance.new("UIListLayout", cScroll)
 cList.Padding = UDim.new(0, 2)
 
 local function rebuildConsoleLines()
-	for _, ch in ipairs(cScroll:GetChildren()) do
+	for _, ch in safeIpairs(cScroll:GetChildren()) do
 		if ch:IsA("TextLabel") then ch:Destroy() end
 	end
 	local currentRank = LEVEL_RANK[Hub.Verbosity] or 2
-	for _, entry in ipairs(Hub.LogHistory) do
+	for _, entry in safeIpairs(Hub.LogHistory) do
 		if (LEVEL_RANK[entry.level] or 2) <= currentRank then
 			local l = Instance.new("TextLabel", cScroll)
 			l.Size = UDim2.new(1, -6, 0, 14)
@@ -898,7 +906,7 @@ function Hub.Round.ToggleRadar()
 end
 
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 3B: ROUND_LOGIC_AND_RADAR_LOOP (REWORKED SHIELD)
+-- MASTER DEV HUB v2.0 | PART 3B: ROUND_LOGIC_AND_RADAR_LOOP
 -- ============================================================================
 local function checkEntityLoS(ent, char, root)
 	if not (ent and char and root) then return false end
@@ -971,7 +979,7 @@ function Hub.Round.ToggleAutoButtons()
 				end)
 
 				local safeBtn = nil
-				for _, entry in ipairs(allButtons) do
+				for _, entry in safeIpairs(allButtons) do
 					if Hub.IsPositionSafe(entry.part.Position + Vector3.new(0, 3, 0), entry.part) then
 						safeBtn = entry
 						break
@@ -1047,17 +1055,18 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	local char = player.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 
-	-- REWORKED CLIENT-SIDE REPULSION SHIELD (Pushes player away from entities smoothly)
 	if Hub.Round.ShieldOn and entitiesFolder and root then
 		local pushRadius = Hub.Config.SafeRadius or 20
-		for _, ent in ipairs(entitiesFolder:GetChildren()) do
+		for _, ent in safeIpairs(entitiesFolder:GetChildren()) do
 			local entRoot = ent:IsA("Model") and (ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart) or ent
 			if entRoot and entRoot:IsA("BasePart") then
 				local diff = root.Position - entRoot.Position
 				local mag = diff.Magnitude
 				if mag > 0.1 and mag <= pushRadius then
-					local pushDir = Vector3.new(diff.X, 0, diff.Z).Unit
-					root.AssemblyLinearVelocity = (pushDir * 40) + Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+					local pushDir = Vector3.new(diff.X, 0, diff.Z)
+					if pushDir.Magnitude > 0.01 then
+						root.AssemblyLinearVelocity = (pushDir.Unit * 40) + Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+					end
 				end
 			end
 		end
@@ -1071,7 +1080,7 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	radarHdr.Text = string.format("LIVE ENTITY RADAR [U: Toggle] — Active: %d", #activeEnts)
 
 	local seen = {}
-	for _, ent in ipairs(activeEnts) do
+	for _, ent in safeIpairs(activeEnts) do
 		seen[ent] = true
 		local tint = ent:GetAttribute("Tint") or Color3.fromRGB(255, 95, 95)
 
@@ -1150,7 +1159,7 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 
 	local btnFolder = Workspace:FindFirstChild("Buttons")
 	if btnFolder then
-		for _, obj in ipairs(btnFolder:GetDescendants()) do
+		for _, obj in safeIpairs(btnFolder:GetDescendants()) do
 			if obj:IsA("ProximityPrompt") and obj.Parent and obj.Parent:IsA("BasePart") then
 				local bhl = obj.Parent:FindFirstChild("HubButtonHL")
 				if Hub.Round.ButtonEspOn and obj.Enabled then
@@ -1170,7 +1179,7 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 end))
 
 table.insert(Hub.CleanupCallbacks, function()
-	for _, d in ipairs(Workspace:GetDescendants()) do
+	for _, d in safeIpairs(Workspace:GetDescendants()) do
 		if d.Name == "HubEntityHL" or d.Name == "HubEntityBB" or d.Name == "HubButtonHL" then
 			d:Destroy()
 		end
@@ -1280,7 +1289,7 @@ end
 
 local function updateItemHighlights(items)
 	local valid = {}
-	for _, entry in ipairs(items) do
+	for _, entry in safeIpairs(items) do
 		if Hub.Items.EspTypes[entry.name] then
 			valid[entry.model] = true
 			if not itemHighlights[entry.model] or not itemHighlights[entry.model].Parent then
@@ -1317,7 +1326,7 @@ end)
 function Hub.Items.RefreshUI(statusText)
 	local items = getMapItems()
 	local counts = {}
-	for _, entry in ipairs(items) do
+	for _, entry in safeIpairs(items) do
 		counts[entry.name] = (counts[entry.name] or 0) + 1
 	end
 
@@ -1412,8 +1421,8 @@ function Hub.Items.ToggleCollect()
 
 				local rawItems = getMapItems()
 				local candidates = {}
-				
-				for _, entry in ipairs(rawItems) do
+
+				for _, entry in safeIpairs(rawItems) do
 					if Hub.Items.FilterMode == "ALL" or Hub.Items.SelectedTypes[entry.name] then
 						local dist = (entry.part.Position - root.Position).Magnitude
 						table.insert(candidates, {
@@ -1434,7 +1443,7 @@ function Hub.Items.ToggleCollect()
 				table.sort(candidates, function(a, b) return a.dist < b.dist end)
 
 				local safeTarget = nil
-				for _, entry in ipairs(candidates) do
+				for _, entry in safeIpairs(candidates) do
 					if Hub.IsPositionSafe(entry.part.Position + Vector3.new(0, 3, 0), entry.model) then
 						safeTarget = entry
 						break
@@ -1495,7 +1504,7 @@ btnAllItemESP.MouseButton1Click:Connect(function()
 	btnAllItemESP.Text = Hub.Items.AllEspOn and "ESP: ALL ON" or "ESP: ALL OFF"
 	btnAllItemESP.BackgroundColor3 = Hub.Items.AllEspOn and T.Accent or T.BgCard
 	btnAllItemESP.TextColor3 = Hub.Items.AllEspOn and Color3.new(1, 1, 1) or T.TextSub
-	for _, entry in ipairs(getMapItems()) do
+	for _, entry in safeIpairs(getMapItems()) do
 		Hub.Items.EspTypes[entry.name] = Hub.Items.AllEspOn
 	end
 	Hub.Items.RefreshUI()
@@ -1558,7 +1567,7 @@ local sessionLoot = {}
 local lastKnownMoney = player:GetAttribute("Money") or 0
 
 local function stripRichText(str)
-	return (str:gsub("<[^>]+>", ""):gsub("^%s+", ""):gsub("%s+$", ""))
+	return (tostring(str or ""):gsub("<[^>]+>", ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
 local function recordDigLoot(rawName, amount)
@@ -1608,7 +1617,8 @@ local function ensureShovelEquipped()
 	if not (char and hum) then return false end
 	if char:FindFirstChild("Shovel") then return true end
 
-	local bagTool = player.Backpack:FindFirstChild("Shovel")
+	local backpack = player:FindFirstChild("Backpack")
+	local bagTool = backpack and backpack:FindFirstChild("Shovel")
 	if bagTool then
 		hum:EquipTool(bagTool)
 		task.wait(0.25)
@@ -1636,7 +1646,8 @@ local function ensureShovelEquipped()
 		Hub.SafeTeleport(char, oldCF)
 		Hub.RestoreCamera(oldCamCF)
 
-		local newTool = player.Backpack:FindFirstChild("Shovel") or char:FindFirstChild("Shovel")
+		local updatedPack = player:FindFirstChild("Backpack")
+		local newTool = (updatedPack and updatedPack:FindFirstChild("Shovel")) or char:FindFirstChild("Shovel")
 		if newTool then
 			hum:EquipTool(newTool)
 			task.wait(0.25)
@@ -1809,7 +1820,7 @@ local function interactWithCatDummy(mode)
 	local t = 0
 	while Hub.Alive and Hub.Lobby.AutoCatOn and t < 3.5 do
 		if dialog and dialog.Visible and pathHolder then
-			for _, child in ipairs(pathHolder:GetChildren()) do
+			for _, child in safeIpairs(pathHolder:GetChildren()) do
 				if child:IsA("TextButton") and child.Visible and child.Text ~= "" then
 					task.wait(0.35)
 					local txt = child.Text:lower()
@@ -1848,7 +1859,7 @@ local function getActiveCats(originPos, collectedSpots)
 	local folder = Workspace:FindFirstChild("KittieSpawns")
 	if not folder then return {} end
 	local cats = {}
-	for _, spot in ipairs(folder:GetChildren()) do
+	for _, spot in safeIpairs(folder:GetChildren()) do
 		if not collectedSpots[spot] then
 			local prompt = spot:FindFirstChildWhichIsA("ProximityPrompt", true)
 			if prompt and prompt.Enabled and prompt.ActionText == "RETRIEVE" then
@@ -2019,10 +2030,10 @@ local function refreshPlayerList()
 		end
 	end
 
-	local playersList = Players:GetPlayers()
-	if type(playersList) ~= "table" then return end
+	local okPlayers, allPlayers = pcall(function() return Players:GetPlayers() end)
+	if not okPlayers or type(allPlayers) ~= "table" then return end
 
-	for _, p in ipairs(playersList) do
+	for _, p in safeIpairs(allPlayers) do
 		if p and p.Parent and p ~= player then
 			local row = playerRows[p]
 			if not row then
@@ -2091,7 +2102,7 @@ local function refreshPlayerList()
 			if backpack then
 				local okPack, packChildren = pcall(function() return backpack:GetChildren() end)
 				if okPack and type(packChildren) == "table" then
-					for _, item in ipairs(packChildren) do
+					for _, item in safeIpairs(packChildren) do
 						if item and item:IsA("Tool") then
 							table.insert(itemsList, item.Name)
 						end
@@ -2102,7 +2113,7 @@ local function refreshPlayerList()
 			if char then
 				local okChar, charChildren = pcall(function() return char:GetChildren() end)
 				if okChar and type(charChildren) == "table" then
-					for _, item in ipairs(charChildren) do
+					for _, item in safeIpairs(charChildren) do
 						if item and item:IsA("Tool") then
 							table.insert(itemsList, item.Name)
 						end
@@ -2302,7 +2313,7 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 		if player:GetAttribute("FogEnd") ~= 10000 then player:SetAttribute("FogEnd", 10000) end
 		if player:GetAttribute("VisionEffective") ~= 2 then player:SetAttribute("VisionEffective", 2) end
 		Lighting.FogEnd = 10000
-		for _, fx in ipairs(Lighting:GetChildren()) do
+		for _, fx in safeIpairs(Lighting:GetChildren()) do
 			if fx:IsA("BlurEffect") or fx:IsA("ColorCorrectionEffect") then
 				fx.Enabled = false
 			end
@@ -2324,7 +2335,7 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	end
 
 	local lines = {}
-	for _, child in ipairs(holder:GetChildren()) do
+	for _, child in safeIpairs(holder:GetChildren()) do
 		if child:IsA("GuiObject") and child.Visible then
 			local lbl = child:FindFirstChild("Label")
 			local detail = (lbl and lbl:IsA("TextLabel") and lbl.Text ~= "") and (" (" .. lbl.Text .. ")") or ""
@@ -2340,7 +2351,6 @@ end))
 -- ============================================================================
 local guideScroll = Hub.TabScrolls.GUIDE
 
--- THEME CUSTOMIZER CARD
 local themeCard = Instance.new("Frame", guideScroll)
 themeCard.Size = UDim2.new(1, 0, 0, 64)
 themeCard.BackgroundColor3 = T.BgCard
@@ -2378,7 +2388,6 @@ btnThemeNeon.MouseButton1Click:Connect(function()
 	Hub.Log("BASIC", "THEME", "Applied Cyber Neon theme palette.")
 end)
 
--- KEYBINDS CARD
 local kbHeaderCard = Instance.new("Frame", guideScroll)
 kbHeaderCard.Size = UDim2.new(1, 0, 0, 24)
 kbHeaderCard.BackgroundColor3 = T.BgCard
@@ -2419,7 +2428,11 @@ local keybindLabels = {
 	{name = "Shutdown", label = "Shutdown / Unload Hub"},
 }
 
-for _, info in ipairs(keybindlabels) do
+for _, kb in safeIpairs(keybindsContainer:GetChildren()) do
+	if kb:IsA("Frame") then kb:Destroy() end
+end
+
+for _, info in safeIpairs(keybindLabels) do
 	local row = Instance.new("Frame", keybindsContainer)
 	row.Size = UDim2.new(1, 0, 0, 26)
 	row.BackgroundTransparency = 1
@@ -2504,4 +2517,4 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gp)
 	end
 end))
 
-Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 fully loaded with Spectator, Theme & Shield Rework!")
+Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 fully loaded with safe iteration guards!")
