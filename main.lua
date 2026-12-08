@@ -2052,7 +2052,7 @@ local function refreshPlayerList()
 				specBtn.TextSize = 9
 
 				row = {holder = holder, infoLbl = infoLbl, specBtn = specBtn}
-				playerRows[p] = row
+                playerRows[p] = row
 
 				specBtn.MouseButton1Click:Connect(function()
 					if spectatorTarget == p then
@@ -2074,14 +2074,14 @@ local function refreshPlayerList()
 				end)
 			end
 
-			-- Update live stats & item inventory scan
+			-- Safe live stats & item inventory scan
 			local char = p.Character
 			local hum = char and char:FindFirstChildOfClass("Humanoid")
 			local hp = hum and math.floor(hum.Health) or 0
 			local maxHp = hum and math.floor(hum.MaxHealth) or 100
 
 			local itemsList = {}
-			local backpack = p:FindFirstChildOfClass("Backpack") or p:FindFirstChild("Backpack")
+			local backpack = p:FindFirstChild("Backpack")
 			if backpack then
 				for _, item in ipairs(backpack:GetChildren()) do
 					table.insert(itemsList, item.Name)
