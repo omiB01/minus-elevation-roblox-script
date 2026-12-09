@@ -59,6 +59,7 @@ local Hub = {
 
 	-- Console Logging System ("BASIC", "DETAILED", "DEBUG")
 	Verbosity = "DETAILED",
+	AutoScroll = true,
 	LogHistory = {},
 	OnLogAdded = nil,
 
@@ -884,7 +885,7 @@ cHeader.Position = UDim2.new(0, 6, 0, 3)
 cHeader.BackgroundTransparency = 1
 
 local cTitle = Instance.new("TextLabel", cHeader)
-cTitle.Size = UDim2.new(0, 110, 1, 0)
+cTitle.Size = UDim2.new(0, 96, 1, 0)
 cTitle.BackgroundTransparency = 1
 cTitle.Text = "LIVE CONSOLE"
 cTitle.TextColor3 = T.TextSub
@@ -893,18 +894,23 @@ cTitle.TextSize = 10
 cTitle.TextXAlignment = Enum.TextXAlignment.Left
 trackLabel(cTitle, "TextSub")
 
+local btnAutoScroll = Hub.MakeButton(cHeader, "SCROLL: ON", T.AccentSoft, T.TextMain)
+btnAutoScroll.Size = UDim2.new(0, 74, 0, 20)
+btnAutoScroll.Position = UDim2.new(1, -296, 0.5, -10)
+btnAutoScroll.TextSize = 9
+
 local btnVerbosity = Hub.MakeButton(cHeader, "LOG: DETAILED", T.BgCard, T.Accent)
-btnVerbosity.Size = UDim2.new(0, 102, 0, 20)
-btnVerbosity.Position = UDim2.new(1, -228, 0.5, -10)
+btnVerbosity.Size = UDim2.new(0, 96, 0, 20)
+btnVerbosity.Position = UDim2.new(1, -218, 0.5, -10)
 btnVerbosity.TextSize = 9
 
 local btnClearLog = Hub.MakeButton(cHeader, "CLEAR", T.BgCard, T.TextSub)
-btnClearLog.Size = UDim2.new(0, 50, 0, 20)
-btnClearLog.Position = UDim2.new(1, -122, 0.5, -10)
+btnClearLog.Size = UDim2.new(0, 48, 0, 20)
+btnClearLog.Position = UDim2.new(1, -118, 0.5, -10)
 btnClearLog.TextSize = 9
 
 local btnPopConsole = Hub.MakeButton(cHeader, "POP OUT", T.BgCard, T.TextSub)
-btnPopConsole.Size = UDim2.new(0, 66, 0, 20)
+btnPopConsole.Size = UDim2.new(0, 64, 0, 20)
 btnPopConsole.Position = UDim2.new(1, -66, 0.5, -10)
 btnPopConsole.TextSize = 9
 
@@ -942,10 +948,21 @@ local function rebuildConsoleLines()
 				or T.TextSub
 		end
 	end
-	cScroll.CanvasPosition = Vector2.new(0, 99999)
+	if Hub.AutoScroll then
+		cScroll.CanvasPosition = Vector2.new(0, 99999)
+	end
 end
 
 Hub.OnLogAdded = rebuildConsoleLines
+
+btnAutoScroll.MouseButton1Click:Connect(function()
+	Hub.AutoScroll = not Hub.AutoScroll
+	btnAutoScroll.Text = "SCROLL: " .. (Hub.AutoScroll and "ON" or "OFF")
+	btnAutoScroll.BackgroundColor3 = Hub.AutoScroll and T.AccentSoft or T.BgCard
+	if Hub.AutoScroll then
+		cScroll.CanvasPosition = Vector2.new(0, 99999)
+	end
+end)
 
 local verbModes = {"BASIC", "DETAILED", "DEBUG"}
 local verbIdx = 2
@@ -1877,13 +1894,13 @@ local function runAutoDigLoop()
 					digRemote:FireServer({X = -4, Y = y, Z = -4})
 					task.wait(0.24)
 					if (player:GetAttribute("Digs") or 0) < before then
-						local baseStart = math.min(16, y + 2)
+						local topLayer = math.min(16, y)
 						for x = -4, 5 do
-							for z = -4, 4 do columnHeights[x .. "," .. z] = baseStart end
+							for z = -4, 4 do columnHeights[x .. "," .. z] = topLayer end
 						end
 						columnHeights["-4,-4"] = y - 1
 						isPitCalibrated = true
-						Hub.Log("DETAILED", "AutoDig", "Calibrated surface at Y=" .. y)
+						Hub.Log("DETAILED", "AutoDig", "Calibrated surface layer at Y=" .. y)
 						task.wait(Hub.Config.DigDelay)
 						break
 					end
@@ -1891,29 +1908,46 @@ local function runAutoDigLoop()
 				isPitCalibrated = true
 			end
 
+			-- True layer-by-layer sweep: finish each Y layer across (X, Z) before stepping down to Y - 1
+			local maxStartY = 16
+			for _, h in pairs(columnHeights) do
+				if type(h) == "number" and h > maxStartY then
+					maxStartY = h
+				end
+			end
+
 			local dugAny = false
-			for x = -4, 5 do
+			for y = maxStartY, 1, -1 do
 				if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
-				for z = -4, 4 do
+				local layerDug = false
+				for x = -4, 5 do
 					if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
-					local key = x .. "," .. z
-					local startY = columnHeights[key] or 16
-					for y = startY, 1, -1 do
+					for z = -4, 4 do
 						if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
-						local before = player:GetAttribute("Digs") or 0
-						digRemote:FireServer({X = x, Y = y, Z = z})
-						task.wait(0.24)
-						local after = player:GetAttribute("Digs") or 0
-						if after < before then
-							dugAny = true
-							columnHeights[key] = y - 1
-							Hub.Log("DETAILED", "AutoDig", string.format("Dug (%d,%d,%d) | Digs left: %d", x, y, z, after))
-							task.wait(Hub.Config.DigDelay)
-							break
-						else
-							columnHeights[key] = y - 1
+						local key = x .. "," .. z
+						local colTop = columnHeights[key] or maxStartY
+						if y <= colTop then
+							local before = player:GetAttribute("Digs") or 0
+							digRemote:FireServer({X = x, Y = y, Z = z})
+							task.wait(0.24)
+							local after = player:GetAttribute("Digs") or 0
+							if after < before then
+								dugAny = true
+								layerDug = true
+								columnHeights[key] = y - 1
+								Hub.Log("DETAILED", "AutoDig", string.format("Layer Y=%d | Dug (%d,%d,%d) | Digs left: %d", y, x, y, z, after))
+								task.wait(Hub.Config.DigDelay)
+							else
+								-- Spot already empty/dug at or above y; lower column ceiling without digging deeper in this spot
+								if y < colTop then
+									columnHeights[key] = y
+								end
+							end
 						end
 					end
+				end
+				if layerDug then
+					Hub.Log("DEBUG", "AutoDig", string.format("Finished sweep pass on layer Y=%d", y))
 				end
 			end
 
@@ -1924,6 +1958,7 @@ local function runAutoDigLoop()
 			elseif not dugAny then
 				isPitCalibrated = false
 				table.clear(columnHeights)
+				Hub.Log("DEBUG", "AutoDig", "No blocks dug in pass; resetting calibration.")
 			end
 		end
 
@@ -1983,8 +2018,12 @@ local function interactWithCatDummy(mode)
 	local head = catDummy and catDummy:FindFirstChild("Head")
 	local prompt = head and (head:FindFirstChild("DialogPrompt") or head:FindFirstChildOfClass("ProximityPrompt"))
 
-	if not (root and head and prompt) then return "ERROR" end
+	if not (root and head and prompt) then
+		Hub.Log("ERROR", "CatQuest", "Cat Dummy or DialogPrompt not found (" .. tostring(mode) .. ").")
+		return "ERROR"
+	end
 
+	Hub.Log("DETAILED", "CatQuest", "Interacting with Cat Dummy [" .. tostring(mode) .. "]...")
 	closeCatDialog()
 	task.wait(0.2)
 	prompt.Enabled = true
@@ -2014,12 +2053,14 @@ local function interactWithCatDummy(mode)
 						task.wait(1.0)
 						closeCatDialog()
 						prompt.Enabled = true
+						Hub.Log("DETAILED", "CatQuest", "Accepted Cat Quest (" .. child.Text .. ").")
 						return "ACCEPTED"
 					else
 						clickGuiBtn(child)
 						task.wait(1.0)
 						closeCatDialog()
 						prompt.Enabled = true
+						Hub.Log("DETAILED", "CatQuest", "Selected dialog option: " .. child.Text)
 						return "DONE"
 					end
 				end
@@ -2028,6 +2069,7 @@ local function interactWithCatDummy(mode)
 				task.wait(0.8)
 				closeCatDialog()
 				prompt.Enabled = true
+				Hub.Log("DETAILED", "CatQuest", "Completed Cat Quest turn-in.")
 				return "TURNED_IN"
 			end
 		end
@@ -2037,6 +2079,7 @@ local function interactWithCatDummy(mode)
 
 	closeCatDialog()
 	prompt.Enabled = true
+	Hub.Log("DEBUG", "CatQuest", "Cat Dummy dialog timed out (" .. tostring(mode) .. ").")
 	return "TIMEOUT"
 end
 
@@ -2065,6 +2108,7 @@ local function getActiveCats(originPos, collectedSpots)
 end
 
 local function runCatCycleLoop()
+	Hub.Log("BASIC", "CatQuest", "Cat Quest Cycle loop started.")
 	while Hub.Alive and Hub.Lobby.AutoCatOn do
 		local char = player.Character
 		local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -2076,6 +2120,7 @@ local function runCatCycleLoop()
 		if #activeCats == 0 then
 			local remaining = math.ceil(nextCatReadyTime - os.clock())
 			if remaining > 0 then
+				Hub.Log("BASIC", "CatQuest", string.format("On cooldown (%ds remaining). Waiting...", remaining))
 				while Hub.Alive and Hub.Lobby.AutoCatOn and os.clock() < nextCatReadyTime do
 					task.wait(1)
 				end
@@ -2084,6 +2129,7 @@ local function runCatCycleLoop()
 		end
 
 		if Hub.LobbyLock ~= nil and Hub.LobbyLock ~= "CATS" then
+			Hub.Log("DEBUG", "CatQuest", "Waiting for " .. tostring(Hub.LobbyLock) .. " lock to release...")
 			task.wait(1)
 			continue
 		end
@@ -2102,6 +2148,7 @@ local function runCatCycleLoop()
 
 			if #activeCats == 0 then
 				nextCatReadyTime = os.clock() + CAT_COOLDOWN_SEC
+				Hub.Log("BASIC", "CatQuest", "No active cats available; cooldown set to 605s.")
 				Hub.UnfreezeCharacter(char)
 				task.wait(0.15)
 				Hub.SafeTeleport(char, startCF)
@@ -2113,6 +2160,7 @@ local function runCatCycleLoop()
 
 		camera.CameraType = Enum.CameraType.Scriptable
 		local retrieved = 0
+		Hub.Log("DETAILED", "CatQuest", string.format("Retrieving cats (%d found)...", #activeCats))
 
 		while Hub.Alive and Hub.Lobby.AutoCatOn and retrieved < 5 do
 			char = player.Character
@@ -2135,12 +2183,14 @@ local function runCatCycleLoop()
 
 			collectedSpots[target.spot] = true
 			retrieved += 1
+			Hub.Log("DETAILED", "CatQuest", string.format("Retrieved cat #%d (%s)", retrieved, tostring(target.spot.Name)))
 			task.wait(0.3)
 		end
 
 		if Hub.Alive and Hub.Lobby.AutoCatOn and retrieved > 0 then
 			interactWithCatDummy("TURNIN")
 			nextCatReadyTime = os.clock() + CAT_COOLDOWN_SEC
+			Hub.Log("BASIC", "CatQuest", string.format("Cycle complete (%d cats turned in). Cooldown: 605s.", retrieved))
 			task.wait(0.6)
 		end
 
@@ -2154,12 +2204,14 @@ local function runCatCycleLoop()
 	end
 
 	if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
+	Hub.Log("BASIC", "CatQuest", "Cat Quest Cycle loop stopped.")
 end
 
 function Hub.Lobby.ToggleAutoCat()
 	Hub.Lobby.AutoCatOn = not Hub.Lobby.AutoCatOn
 	btnAutoCat.Text = "[K] Cat Quest Cycle: " .. (Hub.Lobby.AutoCatOn and "ON" or "OFF")
 	btnAutoCat.BackgroundColor3 = Hub.Lobby.AutoCatOn and T.Success or T.BgCard
+	Hub.Log("BASIC", "LOBBY", "Cat Quest Cycle: " .. (Hub.Lobby.AutoCatOn and "ON" or "OFF"))
 	if Hub.Lobby.AutoCatOn then
 		Hub.SafeSpawn("CatCycle", runCatCycleLoop)
 	else
@@ -2171,6 +2223,7 @@ btnAutoCat.MouseButton1Click:Connect(Hub.Lobby.ToggleAutoCat)
 
 btnSyncBoth.MouseButton1Click:Connect(function()
 	local targetState = not (Hub.Lobby.AutoDigOn and Hub.Lobby.AutoCatOn)
+	Hub.Log("DETAILED", "LOBBY", (targetState and "Starting" or "Stopping") .. " both Auto-Dig & Cat Quest.")
 	if Hub.Lobby.AutoDigOn ~= targetState then Hub.Lobby.ToggleAutoDig() end
 	if Hub.Lobby.AutoCatOn ~= targetState then Hub.Lobby.ToggleAutoCat() end
 	btnSyncBoth.Text = targetState and "STOP BOTH LOBBY AUTOMATIONS" or "START BOTH (NON-CLASHING TURN-TAKING)"
