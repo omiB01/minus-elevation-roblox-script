@@ -1,8 +1,3 @@
-
-
-
-TXT icon
-MasterDevHubV2_Checked
 -- ============================================================================
 -- MASTER DEV HUB v2.0 | PART 1 OF 7: CORE_ENGINE_AND_CONSOLE
 -- ============================================================================
@@ -2689,8 +2684,7 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 	fxTitle.Text = string.format("ACTIVE STATUS EFFECTS (%d)", #lines)
-	fxBody.Text = (#lines > 0) and table.concat(lines, "
-") or "None active"
+	fxBody.Text = (#lines > 0) and table.concat(lines, "\n") or "None active"
 end))
 
 -- ============================================================================
