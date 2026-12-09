@@ -435,6 +435,16 @@ function Hub.Shutdown()
 	Hub.SaveConfig()
 	Hub.Alive = false
 	Hub.LobbyLock = nil
+	if Hub.Lobby then
+		Hub.Lobby.AutoDigOn = false
+		Hub.Lobby.AutoCatOn = false
+	end
+	if Hub.Round then
+		Hub.Round.AutoButtonsOn = false
+	end
+	if Hub.Items then
+		Hub.Items.Collecting = false
+	end
 
 	for _, fn in safeIpairs(Hub.CleanupCallbacks) do
 		pcall(fn)
@@ -453,7 +463,14 @@ function Hub.Shutdown()
 	Hub.RestoreCamera(nil)
 
 	local oldGui = playerGui:FindFirstChild("MasterDevHubV2")
-	if oldGui then oldGui:Destroy() end
+	if oldGui then
+		oldGui.Enabled = false
+		task.defer(function()
+			if oldGui and oldGui.Parent then
+				oldGui:Destroy()
+			end
+		end)
+	end
 
 	_G.MasterHubShutdown = nil
 	print("[MasterDevHub] Completely shut down & unloaded.")
@@ -1135,6 +1152,7 @@ function Hub.Round.ToggleAutoButtons()
 			local startCF = root.CFrame
 			local startCamCF = camera.CFrame
 			local visitedSafeCFs = {}
+			local allPressed = false
 
 			local function getSafeRetreatCF()
 				if startCF and Hub.IsPositionSafe(startCF.Position, nil) then
@@ -1171,7 +1189,7 @@ function Hub.Round.ToggleAutoButtons()
 				end
 
 				if #allButtons == 0 then
-					Hub.Log("BASIC", "AutoButtons", "All buttons pressed! Returning safely.")
+					allPressed = true
 					break
 				end
 
@@ -1233,10 +1251,37 @@ function Hub.Round.ToggleAutoButtons()
 				task.wait(0.3)
 			end
 
+			-- Post-completion safety check: hold at a safe spot if an entity is near startCF until clear
+			if allPressed and Hub.Alive and Hub.Round.AutoButtonsOn then
+				char = player.Character
+				root = char and char:FindFirstChild("HumanoidRootPart")
+				if root and Hub.IsCharacterAlive(char) and not Hub.IsPositionSafe(startCF.Position, nil) then
+					Hub.Log("BASIC", "AutoButtons", "All buttons pressed! Threat near original spot—holding at safe spot until clear...")
+					Hub.RestoreCamera(nil)
+					while Hub.Alive and Hub.Round.AutoButtonsOn and Hub.IsCharacterAlive(char) do
+						if Hub.IsPositionSafe(startCF.Position, nil) then
+							Hub.Log("BASIC", "AutoButtons", "Original spot is now clear! Returning...")
+							break
+						end
+						local holdCF = getSafeRetreatCF()
+						if holdCF and (root.Position - holdCF.Position).Magnitude > 6 then
+							Hub.SafeTeleport(char, holdCF)
+						end
+						task.wait(0.5)
+						char = player.Character
+						root = char and char:FindFirstChild("HumanoidRootPart")
+					end
+				else
+					Hub.Log("BASIC", "AutoButtons", "All buttons pressed! Returning safely.")
+				end
+			end
+
 			Hub.Round.AutoButtonsOn = false
 			btnAutoBtn.Text = "[B] Safe Auto-Buttons: OFF"
 			btnAutoBtn.BackgroundColor3 = T.BgCard
-			if root and root.Parent then
+			char = player.Character
+			root = char and char:FindFirstChild("HumanoidRootPart")
+			if root and root.Parent and Hub.IsCharacterAlive(char) then
 				Hub.SafeTeleport(char, getSafeRetreatCF())
 			end
 			Hub.RestoreCamera(startCamCF)
@@ -2008,13 +2053,6 @@ local function restorePlayerUIState()
 	pcall(function()
 		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, true)
 	end)
-	local newGui = playerGui:FindFirstChild("NewGuiV2")
-	if newGui then
-		local inv = newGui:FindFirstChild("InventoryFrame")
-		if inv and inv:IsA("GuiObject") then
-			inv.Visible = true
-		end
-	end
 end
 
 local function closeCatDialog()
@@ -2165,9 +2203,11 @@ local function runCatCycleLoop()
 				nextCatReadyTime = os.clock() + CAT_COOLDOWN_SEC
 				Hub.Log("BASIC", "CatQuest", "No active cats available; cooldown set to 605s.")
 				closeCatDialog()
-				task.wait(0.15)
-				Hub.SafeTeleport(char, startCF)
-				Hub.RestoreCamera(startCamCF)
+				if Hub.Alive and Hub.Lobby.AutoCatOn then
+					task.wait(0.15)
+					Hub.SafeTeleport(char, startCF)
+					Hub.RestoreCamera(startCamCF)
+				end
 				if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
 				continue
 			end
@@ -2210,9 +2250,11 @@ local function runCatCycleLoop()
 		end
 
 		closeCatDialog()
-		task.wait(0.2)
-		Hub.SafeTeleport(char, startCF)
-		Hub.RestoreCamera(startCamCF)
+		if Hub.Alive and Hub.Lobby.AutoCatOn then
+			task.wait(0.2)
+			Hub.SafeTeleport(char, startCF)
+			Hub.RestoreCamera(startCamCF)
+		end
 
 		if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
 		lobbyStatusLbl.Text = string.format("Lobby Lock: IDLE | Digs: %d", player:GetAttribute("Digs") or 0)
