@@ -1251,7 +1251,6 @@ function Hub.Round.ToggleAutoButtons()
 				task.wait(0.3)
 			end
 
-			-- Post-completion safety check: hold at a safe spot if an entity is near startCF until clear
 			if allPressed and Hub.Alive and Hub.Round.AutoButtonsOn then
 				char = player.Character
 				root = char and char:FindFirstChild("HumanoidRootPart")
@@ -1954,7 +1953,6 @@ local function runAutoDigLoop()
 				isPitCalibrated = true
 			end
 
-			-- True layer-by-layer sweep: finish each Y layer across (X, Z) before stepping down to Y - 1
 			local maxStartY = 16
 			for _, h in pairs(columnHeights) do
 				if type(h) == "number" and h > maxStartY then
@@ -1984,7 +1982,6 @@ local function runAutoDigLoop()
 								Hub.Log("DETAILED", "AutoDig", string.format("Layer Y=%d | Dug (%d,%d,%d) | Digs left: %d", y, x, y, z, after))
 								task.wait(Hub.Config.DigDelay)
 							else
-								-- Spot already empty/dug at or above y; lower column ceiling without digging deeper in this spot
 								if y < colTop then
 									columnHeights[key] = y
 								end
@@ -2292,6 +2289,11 @@ end)
 -- MASTER DEV HUB v2.0 | PART 5.5: PLAYERS_SPECTATOR_AND_STATS_MODULE
 -- ============================================================================
 local playersScroll = Hub.TabScrolls.PLAYERS
+Hub.Players = {
+	ViewMode = "AUTO",   -- "AUTO", "COMPACT", "EXPANDED"
+	StatMode = "CORE",   -- "CORE", "FULL"
+}
+
 local pHeaderCard = Instance.new("Frame", playersScroll)
 pHeaderCard.Size = UDim2.new(1, 0, 0, 26)
 pHeaderCard.BackgroundColor3 = T.BgCard
@@ -2308,8 +2310,6 @@ pHeaderLbl.TextSize = 10
 pHeaderLbl.TextXAlignment = Enum.TextXAlignment.Left
 trackLabel(pHeaderLbl, "Accent")
 
-local specCamMode = "ORBIT" -- "ORBIT" or "FREECAM"
-
 local pCamRow = Instance.new("Frame", playersScroll)
 pCamRow.Size = UDim2.new(1, 0, 0, 24)
 pCamRow.BackgroundTransparency = 1
@@ -2323,12 +2323,56 @@ btnRecenter.Size = UDim2.new(0.5, -3, 1, 0)
 btnRecenter.Position = UDim2.new(0.5, 3, 0, 0)
 btnRecenter.TextSize = 9
 
+local pModeRow = Instance.new("Frame", playersScroll)
+pModeRow.Size = UDim2.new(1, 0, 0, 24)
+pModeRow.BackgroundTransparency = 1
+
+local btnViewMode = Hub.MakeButton(pModeRow, "View: AUTO", T.AccentSoft, T.TextMain)
+btnViewMode.Size = UDim2.new(0.5, -3, 1, 0)
+btnViewMode.TextSize = 9
+
+local btnStatMode = Hub.MakeButton(pModeRow, "Stats: CORE", T.BgCard, T.Warning)
+btnStatMode.Size = UDim2.new(0.5, -3, 1, 0)
+btnStatMode.Position = UDim2.new(0.5, 3, 0, 0)
+btnStatMode.TextSize = 9
+
+-- Pinned Local Player ("YOU") Stats Card
+local selfCard = Instance.new("Frame", playersScroll)
+selfCard.Size = UDim2.new(1, 0, 0, 74)
+selfCard.BackgroundColor3 = T.BgInput
+Hub.StyleCard(selfCard, 7, T.Accent, "BgInput")
+
+local selfTitleLbl = Instance.new("TextLabel", selfCard)
+selfTitleLbl.Size = UDim2.new(1, -14, 0, 18)
+selfTitleLbl.Position = UDim2.new(0, 8, 0, 3)
+selfTitleLbl.BackgroundTransparency = 1
+selfTitleLbl.Text = "YOU (" .. tostring(player.Name) .. ")"
+selfTitleLbl.TextColor3 = T.Accent
+selfTitleLbl.Font = Enum.Font.GothamBold
+selfTitleLbl.TextSize = 10
+selfTitleLbl.TextXAlignment = Enum.TextXAlignment.Left
+trackLabel(selfTitleLbl, "Accent")
+
+local selfBodyLbl = Instance.new("TextLabel", selfCard)
+selfBodyLbl.Size = UDim2.new(1, -16, 1, -22)
+selfBodyLbl.Position = UDim2.new(0, 8, 0, 20)
+selfBodyLbl.BackgroundTransparency = 1
+selfBodyLbl.Text = "Loading stats..."
+selfBodyLbl.TextColor3 = T.TextMain
+selfBodyLbl.Font = Enum.Font.Code
+selfBodyLbl.TextSize = 10
+selfBodyLbl.TextWrapped = true
+selfBodyLbl.TextXAlignment = Enum.TextXAlignment.Left
+selfBodyLbl.TextYAlignment = Enum.TextYAlignment.Top
+trackLabel(selfBodyLbl, "TextMain")
+
 local playerListContainer = Instance.new("Frame", playersScroll)
 playerListContainer.Size = UDim2.new(1, 0, 0, 0)
 playerListContainer.AutomaticSize = Enum.AutomaticSize.Y
 playerListContainer.BackgroundTransparency = 1
-Instance.new("UIListLayout", playerListContainer).Padding = UDim.new(0, 5)
+Instance.new("UIListLayout", playerListContainer).Padding = UDim.new(0, 6)
 
+local specCamMode = "ORBIT" -- "ORBIT" or "FREECAM"
 local spectatorTarget = nil
 local lastSpectatedChar = nil
 local specCamPos = nil
@@ -2336,6 +2380,249 @@ local specYaw = 0
 local specPitch = -0.25
 local isRightDragging = false
 local playerRows = {}
+
+local EFF_KEYS = {
+	"BuffEffective",
+	"ConsumableEffective",
+	"DebuffEffective",
+	"GlobalEffective",
+	"InfoEffective",
+	"InvisibleEffective",
+	"LuckEffective",
+	"PriorityEffective",
+	"StealthEffective",
+	"ToolEffective",
+	"VisionEffective",
+}
+
+local EXTRA_KEYS = {
+	"Buttons",
+	"Floors",
+	"Grabbed",
+	"Crafted",
+	"Eaten",
+	"Distance",
+	"FloorDistance",
+	"MaxSpeed",
+	"TotalOverdriveStamina",
+	"PumpkinCharm",
+	"Digs",
+	"InfoTotal",
+}
+
+local function isRoundActive()
+	local entities = Workspace:FindFirstChild("Entities")
+	if entities and #entities:GetChildren() > 0 then
+		return true
+	end
+	local buttons = Workspace:FindFirstChild("Buttons")
+	if buttons then
+		for _, obj in safeIpairs(buttons:GetDescendants()) do
+			if obj:IsA("ProximityPrompt") and obj.Enabled then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function fmtNum(val, fallback)
+	if val == nil then return fallback or "?" end
+	local n = tonumber(val)
+	if not n then return tostring(val) end
+	if math.abs(n - math.floor(n + 0.5)) < 0.01 then
+		return tostring(math.floor(n + 0.5))
+	end
+	return string.format("%.1f", n)
+end
+
+local function collectStatusEffects(targetPlayer, char)
+	local effects = {}
+	local seen = {}
+
+	local function addEffect(label)
+		if label and label ~= "" and not seen[label] then
+			seen[label] = true
+			table.insert(effects, label)
+		end
+	end
+
+	-- 1. Character Head StatusBar Holder
+	local head = char and char:FindFirstChild("Head")
+	local statusBar = head and head:FindFirstChild("StatusBar")
+	local holder = statusBar and statusBar:FindFirstChild("Holder")
+	if holder then
+		for _, child in safeIpairs(holder:GetChildren()) do
+			if child:IsA("GuiObject") and child.Visible then
+				local lbl = child:FindFirstChild("Label")
+				local detail = (lbl and lbl:IsA("TextLabel") and lbl.Text ~= "") and (" (" .. stripRichText(lbl.Text) .. ")") or ""
+				addEffect(child.Name .. detail)
+			end
+		end
+	end
+
+	-- 2. PlayerGui ScreenGui StatsFrame / active status labels
+	local pGui = targetPlayer and targetPlayer:FindFirstChild("PlayerGui")
+	local screenGui = pGui and pGui:FindFirstChild("ScreenGui")
+	local statsFrame = screenGui and screenGui:FindFirstChild("StatsFrame")
+	local sfHolder = statsFrame and statsFrame:FindFirstChild("Holder")
+	if sfHolder then
+		for _, child in safeIpairs(sfHolder:GetChildren()) do
+			if child:IsA("TextLabel") and child.Visible then
+				local txt = stripRichText(child.Text)
+				if txt ~= "" and not string.find(txt, "100%%") and not string.find(txt, "%-%s*0$") then
+					addEffect(txt)
+				end
+			end
+		end
+	end
+
+	-- 3. Non-zero *Effective attributes on Player
+	if targetPlayer then
+		for _, key in safeIpairs(EFF_KEYS) do
+			local v = tonumber(targetPlayer:GetAttribute(key))
+			if v and math.abs(v) > 0.001 then
+				addEffect(string.format("%s: %s", key:gsub("Effective$", "Eff"), fmtNum(v)))
+			end
+		end
+
+		-- Active boolean/string status attributes on Player
+		local okAttrs, attrs = pcall(function() return targetPlayer:GetAttributes() end)
+		if okAttrs and type(attrs) == "table" then
+			for k, v in pairs(attrs) do
+				local kl = string.lower(tostring(k))
+				if string.find(kl, "effect") or string.find(kl, "status") or string.find(kl, "buff") or string.find(kl, "debuff") then
+					if typeof(v) == "boolean" and v then
+						addEffect(tostring(k))
+					elseif typeof(v) == "string" and v ~= "" then
+						addEffect(tostring(k) .. "=" .. v)
+					elseif typeof(v) == "number" and math.abs(v) > 0.001 and not string.find(kl, "effective") then
+						addEffect(tostring(k) .. ":" .. fmtNum(v))
+					end
+				end
+			end
+		end
+	end
+
+	-- 4. Active status indicators on Character
+	if char then
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		local humStatus = hum and hum:FindFirstChild("Status")
+		if humStatus then
+			for _, child in safeIpairs(humStatus:GetChildren()) do
+				if child:IsA("ValueBase") then
+					if (child:IsA("BoolValue") and child.Value)
+						or (child:IsA("NumberValue") and math.abs(child.Value) > 0.001)
+						or (child:IsA("StringValue") and child.Value ~= "") then
+						addEffect(child.Name .. "=" .. tostring(child.Value))
+					end
+				else
+					addEffect(child.Name)
+				end
+			end
+		end
+	end
+
+	return effects
+end
+
+local function buildPlayerStatStrings(targetPlayer, char, hum, myRoot)
+	local hp = hum and math.floor(hum.Health) or 0
+	local maxHp = hum and math.floor(hum.MaxHealth) or 100
+
+	local walk = (targetPlayer and targetPlayer:GetAttribute("WalkSpeed")) or (hum and hum.WalkSpeed) or 16
+	local run = (targetPlayer and targetPlayer:GetAttribute("RunSpeed")) or (targetPlayer and targetPlayer:GetAttribute("MaxSpeed")) or "?"
+	local stam = targetPlayer and targetPlayer:GetAttribute("Stamina")
+	local maxStam = targetPlayer and targetPlayer:GetAttribute("MaxStamina")
+	local stamRegen = targetPlayer and targetPlayer:GetAttribute("StaminaRegen")
+	local stamOvl = targetPlayer and targetPlayer:GetAttribute("StaminaOverload")
+	local bat = targetPlayer and targetPlayer:GetAttribute("Battery")
+	local maxBat = targetPlayer and targetPlayer:GetAttribute("MaxBattery")
+	local batOvl = targetPlayer and targetPlayer:GetAttribute("BatteryOverload")
+	local fear = targetPlayer and targetPlayer:GetAttribute("Fear")
+	local prio = targetPlayer and targetPlayer:GetAttribute("Priority")
+	local luck = targetPlayer and targetPlayer:GetAttribute("Luck")
+	local money = targetPlayer and targetPlayer:GetAttribute("Money")
+
+	local itemsList = {}
+	local backpack = targetPlayer and targetPlayer:FindFirstChild("Backpack")
+	if backpack then
+		local okPack, packChildren = pcall(function() return backpack:GetChildren() end)
+		if okPack and type(packChildren) == "table" then
+			for _, item in safeIpairs(packChildren) do
+				if item and item:IsA("Tool") then
+					table.insert(itemsList, item.Name)
+				end
+			end
+		end
+	end
+	if char then
+		local okChar, charChildren = pcall(function() return char:GetChildren() end)
+		if okChar and type(charChildren) == "table" then
+			for _, item in safeIpairs(charChildren) do
+				if item and item:IsA("Tool") then
+					table.insert(itemsList, "[" .. item.Name .. "]")
+				end
+			end
+		end
+	end
+	local itemsStr = (#itemsList > 0) and table.concat(itemsList, ", ") or "None"
+
+	local distStr = ""
+	if targetPlayer ~= player and myRoot and char then
+		local tRoot = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+		if tRoot and tRoot:IsA("BasePart") then
+			distStr = string.format(" | %dm", math.floor((tRoot.Position - myRoot.Position).Magnitude))
+		end
+	end
+
+	local effects = collectStatusEffects(targetPlayer, char)
+	local fxStr = (#effects > 0) and table.concat(effects, ", ") or "None"
+
+	local stamStr = string.format("STM:%s/%s", fmtNum(stam, "?"), fmtNum(maxStam, "?"))
+	if stamRegen ~= nil or stamOvl ~= nil then
+		stamStr = stamStr .. string.format(" (R:%s/O:%s)", fmtNum(stamRegen, "?"), fmtNum(stamOvl, "0"))
+	end
+
+	local batStr = string.format("BAT:%s/%s", fmtNum(bat, "?"), fmtNum(maxBat, "?"))
+	if batOvl ~= nil then
+		batStr = batStr .. string.format(" (O:%s)", fmtNum(batOvl, "0"))
+	end
+
+	local coreLine1 = string.format("HP:%d/%d%s | Walk:%s | Run:%s", hp, maxHp, distStr, fmtNum(walk, "?"), fmtNum(run, "?"))
+	local coreLine2 = string.format("%s | %s", stamStr, batStr)
+	local coreLine3 = string.format("Fear:%s | Prio:%s | Luck:%s | $%s", fmtNum(fear, "?"), fmtNum(prio, "?"), fmtNum(luck, "?"), fmtNum(money, "?"))
+	local coreLine4 = "FX: " .. fxStr .. " | Bag: " .. itemsStr
+
+	if Hub.Players.StatMode ~= "FULL" then
+		return table.concat({coreLine1, coreLine2, coreLine3, coreLine4}, "\n"), #effects
+	end
+
+	-- FULL mode: include all *Effective multipliers and extra player attributes
+	local effParts = {}
+	if targetPlayer then
+		for _, key in safeIpairs(EFF_KEYS) do
+			local v = targetPlayer:GetAttribute(key)
+			if v ~= nil then
+				table.insert(effParts, string.format("%s:%s", key:gsub("Effective$", "Eff"), fmtNum(v, "0")))
+			end
+		end
+	end
+	local effLine = "EFF: " .. ((#effParts > 0) and table.concat(effParts, " | ") or "None")
+
+	local extraParts = {}
+	if targetPlayer then
+		for _, key in safeIpairs(EXTRA_KEYS) do
+			local v = targetPlayer:GetAttribute(key)
+			if v ~= nil then
+				table.insert(extraParts, string.format("%s:%s", key, fmtNum(v, "0")))
+			end
+		end
+	end
+	local extraLine = "EXTRA: " .. ((#extraParts > 0) and table.concat(extraParts, " | ") or "None")
+
+	return table.concat({coreLine1, coreLine2, coreLine3, coreLine4, effLine, extraLine}, "\n"), #effects
+end
 
 local function getTargetAnchor(targetPlayer)
 	local char = targetPlayer and targetPlayer.Character
@@ -2387,7 +2674,42 @@ btnRecenter.MouseButton1Click:Connect(function()
 	Hub.Log("DEBUG", "PLAYERS", "Recentered camera on " .. spectatorTarget.Name)
 end)
 
+local viewModes = {"AUTO", "COMPACT", "EXPANDED"}
+local viewIdx = 1
+btnViewMode.MouseButton1Click:Connect(function()
+	viewIdx = (viewIdx % #viewModes) + 1
+	Hub.Players.ViewMode = viewModes[viewIdx]
+	btnViewMode.Text = "View: " .. Hub.Players.ViewMode
+	btnViewMode.BackgroundColor3 = (Hub.Players.ViewMode ~= "COMPACT") and T.AccentSoft or T.BgCard
+	Hub.Log("DETAILED", "PLAYERS", "Player card view mode set to " .. Hub.Players.ViewMode)
+end)
+
+btnStatMode.MouseButton1Click:Connect(function()
+	Hub.Players.StatMode = (Hub.Players.StatMode == "CORE") and "FULL" or "CORE"
+	btnStatMode.Text = "Stats: " .. Hub.Players.StatMode
+	btnStatMode.BackgroundColor3 = (Hub.Players.StatMode == "FULL") and T.Warning or T.BgCard
+	Hub.Log("DETAILED", "PLAYERS", "Player stat detail mode set to " .. Hub.Players.StatMode)
+end)
+
 local function refreshPlayerList()
+	local roundNow = isRoundActive()
+	local expanded = (Hub.Players.ViewMode == "EXPANDED") or (Hub.Players.ViewMode == "AUTO" and roundNow)
+	local isFull = (Hub.Players.StatMode == "FULL")
+
+	pHeaderLbl.Text = string.format("PLAYERS & STATS (%s | %s)",
+		roundNow and "IN-ROUND" or "LOBBY",
+		Hub.Players.StatMode)
+
+	local myChar = player.Character
+	local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+	local myRoot = myChar and (myChar:FindFirstChild("HumanoidRootPart") or myChar.PrimaryPart)
+
+	-- Update pinned YOU card
+	local selfText = buildPlayerStatStrings(player, myChar, myHum, myRoot)
+	selfBodyLbl.Text = selfText
+	selfBodyLbl.TextSize = expanded and 11 or 10
+	selfCard.Size = UDim2.new(1, 0, 0, isFull and 106 or (expanded and 84 or 72))
+
 	for p, row in pairs(playerRows) do
 		if not p or not p.Parent then
 			if spectatorTarget == p then
@@ -2417,7 +2739,7 @@ local function refreshPlayerList()
 				Hub.StyleCard(holder, 6, T.Border, "BgCard")
 
 				local nameLbl = Instance.new("TextLabel", holder)
-				nameLbl.Size = UDim2.new(0.6, -10, 0, 20)
+				nameLbl.Size = UDim2.new(1, -82, 0, 20)
 				nameLbl.Position = UDim2.new(0, 8, 0, 4)
 				nameLbl.BackgroundTransparency = 1
 				nameLbl.Text = tostring(p.Name) .. " (" .. tostring(p.DisplayName) .. ")"
@@ -2428,22 +2750,24 @@ local function refreshPlayerList()
 				trackLabel(nameLbl, "TextMain")
 
 				local infoLbl = Instance.new("TextLabel", holder)
-				infoLbl.Size = UDim2.new(0.6, -10, 0, 20)
+				infoLbl.Size = UDim2.new(1, -16, 1, -26)
 				infoLbl.Position = UDim2.new(0, 8, 0, 24)
 				infoLbl.BackgroundTransparency = 1
-				infoLbl.Text = "HP: ? | Items: ?"
+				infoLbl.Text = "Loading..."
 				infoLbl.TextColor3 = T.TextSub
 				infoLbl.Font = Enum.Font.Code
 				infoLbl.TextSize = 9
+				infoLbl.TextWrapped = true
 				infoLbl.TextXAlignment = Enum.TextXAlignment.Left
+				infoLbl.TextYAlignment = Enum.TextYAlignment.Top
 				trackLabel(infoLbl, "TextSub")
 
 				local specBtn = Hub.MakeButton(holder, "SPECTATE", T.BgHeader, T.TextSub)
-				specBtn.Size = UDim2.new(0, 68, 0, 22)
-				specBtn.Position = UDim2.new(1, -74, 0.5, -11)
+				specBtn.Size = UDim2.new(0, 68, 0, 20)
+				specBtn.Position = UDim2.new(1, -74, 0, 4)
 				specBtn.TextSize = 9
 
-				row = {holder = holder, infoLbl = infoLbl, specBtn = specBtn}
+				row = {holder = holder, nameLbl = nameLbl, infoLbl = infoLbl, specBtn = specBtn}
 				playerRows[p] = row
 
 				specBtn.MouseButton1Click:Connect(function()
@@ -2477,35 +2801,25 @@ local function refreshPlayerList()
 
 			local char = p.Character
 			local hum = char and char:FindFirstChildOfClass("Humanoid")
-			local hp = hum and math.floor(hum.Health) or 0
-			local maxHp = hum and math.floor(hum.MaxHealth) or 100
+			local fullText, fxCount = buildPlayerStatStrings(p, char, hum, myRoot)
 
-			local itemsList = {}
-			local backpack = p:FindFirstChild("Backpack")
-			if backpack then
-				local okPack, packChildren = pcall(function() return backpack:GetChildren() end)
-				if okPack and type(packChildren) == "table" then
-					for _, item in safeIpairs(packChildren) do
-						if item and item:IsA("Tool") then
-							table.insert(itemsList, item.Name)
-						end
-					end
-				end
+			row.nameLbl.TextSize = expanded and 11 or 10
+			row.infoLbl.TextSize = expanded and 10 or 9
+			row.infoLbl.TextColor3 = (fxCount > 0) and T.Warning or T.TextSub
+
+			if expanded or isFull then
+				row.infoLbl.Text = fullText
+				row.holder.Size = UDim2.new(1, 0, 0, isFull and 112 or 86)
+			else
+				local hp = hum and math.floor(hum.Health) or 0
+				local maxHp = hum and math.floor(hum.MaxHealth) or 100
+				local walk = fmtNum((p:GetAttribute("WalkSpeed")) or (hum and hum.WalkSpeed) or 16, "16")
+				local run = fmtNum((p:GetAttribute("RunSpeed")) or (p:GetAttribute("MaxSpeed")) or "?", "?")
+				local stam = fmtNum(p:GetAttribute("Stamina"), "?")
+				local maxStam = fmtNum(p:GetAttribute("MaxStamina"), "?")
+				row.infoLbl.Text = string.format("HP:%d/%d | Walk:%s Run:%s | STM:%s/%s | FX:%d", hp, maxHp, walk, run, stam, maxStam, fxCount)
+				row.holder.Size = UDim2.new(1, 0, 0, 50)
 			end
-
-			if char then
-				local okChar, charChildren = pcall(function() return char:GetChildren() end)
-				if okChar and type(charChildren) == "table" then
-					for _, item in safeIpairs(charChildren) do
-						if item and item:IsA("Tool") then
-							table.insert(itemsList, item.Name)
-						end
-					end
-				end
-			end
-
-			local itemsStr = (#itemsList > 0) and table.concat(itemsList, ", ") or "None"
-			row.infoLbl.Text = string.format("HP: %d/%d | Items: %s", hp, maxHp, itemsStr)
 		end
 	end
 end
@@ -2587,7 +2901,6 @@ Hub.AddConn(RunService.RenderStepped:Connect(function(dt)
 			if UserInputService:IsKeyDown(Enum.KeyCode.Q) then moveVec -= Vector3.new(0, 1, 0) end
 		end
 
-		-- Only move specCamPos when a movement key is actively held; otherwise keep camera fixed
 		if moveVec.Magnitude > 0 then
 			local speed = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) and 65 or 30
 			specCamPos += moveVec.Unit * speed * dt
