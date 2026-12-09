@@ -15,6 +15,7 @@ local VirtualInputManager = game:GetService("VirtualInputManager")
 local TextChatService = game:GetService("TextChatService")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
+local StarterGui = game:GetService("StarterGui")
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
@@ -2003,10 +2004,24 @@ local function clickGuiBtn(btn)
 	return true
 end
 
+local function restorePlayerUIState()
+	pcall(function()
+		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, true)
+	end)
+	local newGui = playerGui:FindFirstChild("NewGuiV2")
+	if newGui then
+		local inv = newGui:FindFirstChild("InventoryFrame")
+		if inv and inv:IsA("GuiObject") then
+			inv.Visible = true
+		end
+	end
+end
+
 local function closeCatDialog()
 	local newGui = playerGui:FindFirstChild("NewGuiV2")
 	local dialog = newGui and newGui:FindFirstChild("DialogFrame")
 	if dialog then dialog.Visible = false end
+	restorePlayerUIState()
 	Hub.UnfreezeCharacter(player.Character)
 end
 
@@ -2149,7 +2164,7 @@ local function runCatCycleLoop()
 			if #activeCats == 0 then
 				nextCatReadyTime = os.clock() + CAT_COOLDOWN_SEC
 				Hub.Log("BASIC", "CatQuest", "No active cats available; cooldown set to 605s.")
-				Hub.UnfreezeCharacter(char)
+				closeCatDialog()
 				task.wait(0.15)
 				Hub.SafeTeleport(char, startCF)
 				Hub.RestoreCamera(startCamCF)
@@ -2194,7 +2209,7 @@ local function runCatCycleLoop()
 			task.wait(0.6)
 		end
 
-		Hub.UnfreezeCharacter(char)
+		closeCatDialog()
 		task.wait(0.2)
 		Hub.SafeTeleport(char, startCF)
 		Hub.RestoreCamera(startCamCF)
@@ -2204,6 +2219,7 @@ local function runCatCycleLoop()
 	end
 
 	if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
+	restorePlayerUIState()
 	Hub.Log("BASIC", "CatQuest", "Cat Quest Cycle loop stopped.")
 end
 
