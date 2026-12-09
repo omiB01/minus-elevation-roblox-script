@@ -441,6 +441,7 @@ function Hub.Shutdown()
 	end
 	if Hub.Round then
 		Hub.Round.AutoButtonsOn = false
+		Hub.Round.VendingEspOn = false
 	end
 	if Hub.Items then
 		Hub.Items.Collecting = false
@@ -1037,6 +1038,7 @@ Hub.Round = {
 	ButtonEspOn = false,
 	AutoButtonsOn = false,
 	RadarVisible = true,
+	VendingEspOn = false,
 }
 
 local rGrid = Instance.new("Frame", roundScroll)
@@ -1124,7 +1126,7 @@ function Hub.Round.ToggleRadar()
 end
 
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 3B: ROUND_LOGIC_AND_RADAR_LOOP
+-- MASTER DEV HUB v2.0 | PART 3B: ROUND_LOGIC_RADAR_AND_VENDING_MACHINES
 -- ============================================================================
 local function checkEntityLoS(ent, char, root)
 	if not (ent and char and root) then return false end
@@ -1136,6 +1138,328 @@ local function checkEntityLoS(ent, char, root)
 	local hit = Workspace:Raycast(eye.Position, root.Position - eye.Position, params)
 	return (not hit or not hit.Instance.CanCollide)
 end
+
+-- Vending Machine Scanner, Highlight & Exact Front-Facing Teleport
+local vendCard = Instance.new("Frame", roundScroll)
+vendCard.Size = UDim2.new(1, 0, 0, 0)
+vendCard.AutomaticSize = Enum.AutomaticSize.Y
+vendCard.BackgroundColor3 = T.BgInput
+Hub.StyleCard(vendCard, 7, T.Border, "BgInput")
+
+local vendHdrRow = Instance.new("Frame", vendCard)
+vendHdrRow.Size = UDim2.new(1, -12, 0, 22)
+vendHdrRow.Position = UDim2.new(0, 6, 0, 4)
+vendHdrRow.BackgroundTransparency = 1
+
+local vendHdr = Instance.new("TextLabel", vendHdrRow)
+vendHdr.Size = UDim2.new(1, -134, 1, 0)
+vendHdr.BackgroundTransparency = 1
+vendHdr.Text = "VENDING MACHINES — Found: 0"
+vendHdr.TextColor3 = T.Accent
+vendHdr.Font = Enum.Font.GothamBold
+vendHdr.TextSize = 10
+vendHdr.TextXAlignment = Enum.TextXAlignment.Left
+trackLabel(vendHdr, "Accent")
+
+local btnVendESP = Hub.MakeButton(vendHdrRow, "HL: OFF", T.BgCard, T.TextSub)
+btnVendESP.Size = UDim2.new(0, 58, 1, 0)
+btnVendESP.Position = UDim2.new(1, -130, 0, 0)
+btnVendESP.TextSize = 9
+
+local btnRefreshVend = Hub.MakeButton(vendHdrRow, "SCAN", T.BgCard, T.TextMain)
+btnRefreshVend.Size = UDim2.new(0, 66, 1, 0)
+btnRefreshVend.Position = UDim2.new(1, -66, 0, 0)
+btnRefreshVend.TextSize = 9
+
+local vendList = Instance.new("Frame", vendCard)
+vendList.Size = UDim2.new(1, -12, 0, 0)
+vendList.Position = UDim2.new(0, 6, 0, 28)
+vendList.AutomaticSize = Enum.AutomaticSize.Y
+vendList.BackgroundTransparency = 1
+
+local vendListLayout = Instance.new("UIListLayout", vendList)
+vendListLayout.Padding = UDim.new(0, 4)
+
+local vendPadBottom = Instance.new("UIPadding", vendCard)
+vendPadBottom.PaddingBottom = UDim.new(0, 6)
+
+local vendingHighlights = {}
+
+local function getMachineHighlightColor(colorLabel)
+	local l = string.lower(tostring(colorLabel or ""))
+	if string.find(l, "blue") then return Color3.fromRGB(75, 165, 255) end
+	if string.find(l, "green") then return Color3.fromRGB(65, 225, 130) end
+	if string.find(l, "red") then return Color3.fromRGB(255, 85, 95) end
+	return Color3.fromRGB(255, 200, 75)
+end
+
+local function clearVendingHighlights()
+	for targetObj, hl in pairs(vendingHighlights) do
+		if hl and hl.Parent then hl:Destroy() end
+		vendingHighlights[targetObj] = nil
+	end
+end
+
+table.insert(Hub.CleanupCallbacks, clearVendingHighlights)
+
+local function syncVendingHighlights(machines)
+	if not Hub.Round.VendingEspOn then
+		clearVendingHighlights()
+		return
+	end
+
+	local activeTargets = {}
+	for _, m in safeIpairs(machines) do
+		local adornee = m.model or m.anchor or (m.prompt and m.prompt.Parent)
+		if adornee and adornee.Parent then
+			activeTargets[adornee] = true
+			local hl = vendingHighlights[adornee]
+			if not hl or not hl.Parent then
+				hl = Instance.new("Highlight")
+				hl.Name = "HubVendingHL"
+				hl.Adornee = adornee
+				hl.Parent = adornee
+				vendingHighlights[adornee] = hl
+			end
+			hl.FillColor = getMachineHighlightColor(m.colorLabel)
+			hl.OutlineColor = Color3.new(1, 1, 1)
+			hl.FillTransparency = 0.45
+			hl.OutlineTransparency = 0.1
+		end
+	end
+
+	for adornee, hl in pairs(vendingHighlights) do
+		if not activeTargets[adornee] or not adornee or not adornee.Parent then
+			if hl and hl.Parent then hl:Destroy() end
+			vendingHighlights[adornee] = nil
+		end
+	end
+end
+
+btnVendESP.MouseButton1Click:Connect(function()
+	Hub.Round.VendingEspOn = not Hub.Round.VendingEspOn
+	btnVendESP.Text = Hub.Round.VendingEspOn and "HL: ON" or "HL: OFF"
+	btnVendESP.BackgroundColor3 = Hub.Round.VendingEspOn and T.Success or T.BgCard
+	btnVendESP.TextColor3 = Hub.Round.VendingEspOn and Color3.new(1, 1, 1) or T.TextSub
+	Hub.Log("DETAILED", "Vending", "Vending Machine Highlight: " .. (Hub.Round.VendingEspOn and "ON" or "OFF"))
+	if Hub.RefreshVendingUI then pcall(Hub.RefreshVendingUI) end
+end)
+
+local function parseVendingPrompt(prompt)
+	local rawObj = tostring(prompt.ObjectText or "")
+	local rawAct = tostring(prompt.ActionText or "")
+
+	local itemName = rawObj ~= "" and rawObj or rawAct
+	local costText = nil
+
+	local scrapMatch = rawAct:match("%((.-)%s*[Ss]crap") or rawAct:match("x%s*(%d+)%s*[Ss]crap") or rawAct:match("(%d+)%s*[Ss]crap")
+	if scrapMatch then
+		costText = (scrapMatch:match("^x?%d+$") and (scrapMatch:match("^x") and scrapMatch or ("x" .. scrapMatch)) or scrapMatch) .. " Scrap"
+	else
+		local paren = rawAct:match("%((.-)%)")
+		if paren and paren ~= "" then
+			costText = paren
+		elseif rawObj ~= "" and rawAct ~= "" and rawAct ~= rawObj then
+			costText = rawAct
+		else
+			costText = "Cost ?"
+		end
+	end
+
+	return itemName, costText
+end
+
+local function getVendingFrontCFrame(prompt, machineModel, anchorPart)
+	local baseCF = nil
+	if anchorPart and anchorPart:IsA("BasePart") then
+		baseCF = anchorPart.CFrame
+	elseif machineModel and machineModel:IsA("Model") then
+		baseCF = machineModel:GetPivot()
+	elseif prompt.Parent and prompt.Parent:IsA("BasePart") then
+		baseCF = prompt.Parent.CFrame
+	end
+	if not baseCF then return nil end
+
+	local centerPos = baseCF.Position
+	local halfExtentLook = 2.2
+	if machineModel and machineModel:IsA("Model") then
+		local _, size = machineModel:GetBoundingBox()
+		local look = baseCF.LookVector.Unit
+		halfExtentLook = math.max(1.8, (math.abs(size.X * look.X) + math.abs(size.Y * look.Y) + math.abs(size.Z * look.Z)) * 0.5)
+	elseif anchorPart and anchorPart:IsA("BasePart") then
+		local look = baseCF.LookVector.Unit
+		halfExtentLook = math.max(1.8, (math.abs(anchorPart.Size.X * look.X) + math.abs(anchorPart.Size.Y * look.Y) + math.abs(anchorPart.Size.Z * look.Z)) * 0.5)
+	end
+
+	local standDist = halfExtentLook + 2.4
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	local ignoreList = {player.Character}
+	if machineModel then table.insert(ignoreList, machineModel) end
+	if anchorPart then table.insert(ignoreList, anchorPart) end
+	rayParams.FilterDescendantsInstances = ignoreList
+
+	local function candidateCF(dirVec)
+		local horiz = Vector3.new(dirVec.X, 0, dirVec.Z)
+		if horiz.Magnitude < 0.01 then horiz = Vector3.new(0, 0, 1) end
+		horiz = horiz.Unit
+
+		local rayStart = Vector3.new(centerPos.X, centerPos.Y, centerPos.Z)
+		local hit = Workspace:Raycast(rayStart, horiz * (standDist + 1.0), rayParams)
+		local actualDist = standDist
+		if hit and hit.Distance > 1.5 then
+			actualDist = math.min(standDist, math.max(1.8, hit.Distance - 1.2))
+		end
+
+		local standPos = Vector3.new(
+			centerPos.X + horiz.X * actualDist,
+			centerPos.Y,
+			centerPos.Z + horiz.Z * actualDist
+		)
+
+		local floorHit = Workspace:Raycast(standPos + Vector3.new(0, 2.5, 0), Vector3.new(0, -6, 0), rayParams)
+		if floorHit then
+			standPos = Vector3.new(standPos.X, floorHit.Position.Y + 2.6, standPos.Z)
+		end
+
+		local lookTarget = Vector3.new(centerPos.X, standPos.Y, centerPos.Z)
+		return CFrame.lookAt(standPos, lookTarget), (hit == nil or hit.Distance >= standDist)
+	end
+
+	local cfPosLook, posClear = candidateCF(baseCF.LookVector)
+	if posClear then
+		return cfPosLook
+	end
+
+	local cfNegLook, negClear = candidateCF(-baseCF.LookVector)
+	if negClear then
+		return cfNegLook
+	end
+
+	return cfPosLook
+end
+
+local function scanVendingMachines()
+	local found = {}
+	local seenPrompts = {}
+	local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+
+	local snackFolder = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("SnackMachines")
+	local searchRoots = {}
+	if snackFolder then
+		table.insert(searchRoots, snackFolder)
+	else
+		table.insert(searchRoots, Workspace)
+	end
+
+	for _, sRoot in safeIpairs(searchRoots) do
+		for _, desc in safeIpairs(sRoot:GetDescendants()) do
+			if desc:IsA("ProximityPrompt") and not seenPrompts[desc] then
+				local pNameLower = string.lower(desc.Name)
+				local pathLower = string.lower(desc:GetFullName() .. " " .. tostring(desc.ObjectText) .. " " .. tostring(desc.ActionText))
+				if string.find(pNameLower, "vending") or string.find(pathLower, "snackmachine") or string.find(pathLower, "vending") then
+					seenPrompts[desc] = true
+					local machineModel = desc:FindFirstAncestorWhichIsA("Model")
+					if machineModel == Workspace.Map or machineModel == snackFolder then
+						machineModel = nil
+					end
+					local anchorPart = (desc.Parent and desc.Parent:IsA("BasePart")) and desc.Parent
+						or (machineModel and (machineModel:FindFirstChild("Dispense") or machineModel.PrimaryPart or machineModel:FindFirstChildWhichIsA("BasePart")))
+						or nil
+
+					local frontCF = getVendingFrontCFrame(desc, machineModel, anchorPart)
+					local colorLabel = machineModel and machineModel.Name or (anchorPart and anchorPart.Name or "Machine")
+					local itemName, costText = parseVendingPrompt(desc)
+					local dist = (root and frontCF) and math.floor((frontCF.Position - root.Position).Magnitude) or 9999
+
+					table.insert(found, {
+						prompt = desc,
+						model = machineModel,
+						anchor = anchorPart,
+						colorLabel = colorLabel,
+						itemName = itemName,
+						costText = costText,
+						frontCF = frontCF,
+						dist = dist,
+					})
+				end
+			end
+		end
+	end
+
+	table.sort(found, function(a, b)
+		if a.itemName == b.itemName then
+			return a.dist < b.dist
+		end
+		return a.itemName < b.itemName
+	end)
+
+	return found
+end
+
+local function refreshVendingUI()
+	for _, ch in safeIpairs(vendList:GetChildren()) do
+		if ch:IsA("Frame") then ch:Destroy() end
+	end
+
+	local machines = scanVendingMachines()
+	syncVendingHighlights(machines)
+	vendHdr.Text = string.format("VENDING MACHINES — Found: %d", #machines)
+
+	if #machines == 0 then
+		local emptyLbl = Instance.new("TextLabel", vendList)
+		emptyLbl.Size = UDim2.new(1, 0, 0, 20)
+		emptyLbl.BackgroundTransparency = 1
+		emptyLbl.Text = "No vending machines on current map."
+		emptyLbl.TextColor3 = T.TextMuted
+		emptyLbl.Font = Enum.Font.Code
+		emptyLbl.TextSize = 9
+		emptyLbl.TextXAlignment = Enum.TextXAlignment.Left
+		return
+	end
+
+	for _, m in safeIpairs(machines) do
+		local row = Instance.new("Frame", vendList)
+		row.Size = UDim2.new(1, 0, 0, 24)
+		row.BackgroundColor3 = T.BgCard
+		Hub.StyleCard(row, 5, T.Border, "BgCard")
+
+		local lbl = Instance.new("TextLabel", row)
+		lbl.Size = UDim2.new(1, -66, 1, 0)
+		lbl.Position = UDim2.new(0, 6, 0, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.Text = string.format("[%s] %s — %s (%dm)", m.colorLabel, m.itemName, m.costText, m.dist)
+		lbl.TextColor3 = T.TextMain
+		lbl.Font = Enum.Font.Code
+		lbl.TextSize = 9
+		lbl.TextTruncate = Enum.TextTruncate.AtEnd
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		trackLabel(lbl, "TextMain")
+
+		local tpBtn = Hub.MakeButton(row, "TP FRONT", T.AccentSoft, T.TextMain)
+		tpBtn.Size = UDim2.new(0, 56, 0, 18)
+		tpBtn.Position = UDim2.new(1, -60, 0.5, -9)
+		tpBtn.TextSize = 8
+
+		tpBtn.MouseButton1Click:Connect(function()
+			local char = player.Character
+			if not Hub.IsCharacterAlive(char) then
+				Hub.Log("ERROR", "Vending", "Character is not alive.")
+				return
+			end
+			local latestCF = getVendingFrontCFrame(m.prompt, m.model, m.anchor) or m.frontCF
+			if latestCF then
+				Hub.SafeTeleport(char, latestCF)
+				Hub.Log("DETAILED", "Vending", string.format("Teleported in front of [%s] %s (%s)", m.colorLabel, m.itemName, m.costText))
+			else
+				Hub.Log("ERROR", "Vending", "Could not compute front position for " .. tostring(m.itemName))
+			end
+		end)
+	end
+end
+
+Hub.RefreshVendingUI = refreshVendingUI
+btnRefreshVend.MouseButton1Click:Connect(refreshVendingUI)
 
 function Hub.Round.ToggleAutoButtons()
 	Hub.Round.AutoButtonsOn = not Hub.Round.AutoButtonsOn
@@ -1294,6 +1618,7 @@ btnBtnESP.MouseButton1Click:Connect(Hub.Round.ToggleButtonESP)
 btnAutoBtn.MouseButton1Click:Connect(Hub.Round.ToggleAutoButtons)
 
 local radarThrottle = 0
+local vendThrottle = 0
 Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	if not Hub.Alive then return end
 	local entitiesFolder = Workspace:FindFirstChild("Entities")
@@ -1315,6 +1640,12 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 				end
 			end
 		end
+	end
+
+	vendThrottle += dt
+	if vendThrottle >= 3.0 then
+		vendThrottle = 0
+		pcall(refreshVendingUI)
 	end
 
 	radarThrottle += dt
@@ -1423,9 +1754,11 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	end
 end))
 
+pcall(refreshVendingUI)
+
 table.insert(Hub.CleanupCallbacks, function()
 	for _, d in safeIpairs(Workspace:GetDescendants()) do
-		if d.Name == "HubEntityHL" or d.Name == "HubEntityBB" or d.Name == "HubButtonHL" then
+		if d.Name == "HubEntityHL" or d.Name == "HubEntityBB" or d.Name == "HubButtonHL" or d.Name == "HubVendingHL" then
 			d:Destroy()
 		end
 	end
@@ -2338,13 +2671,24 @@ btnStatMode.TextSize = 9
 
 -- Pinned Local Player ("YOU") Stats Card
 local selfCard = Instance.new("Frame", playersScroll)
-selfCard.Size = UDim2.new(1, 0, 0, 74)
+selfCard.Size = UDim2.new(1, 0, 0, 0)
+selfCard.AutomaticSize = Enum.AutomaticSize.Y
 selfCard.BackgroundColor3 = T.BgInput
 Hub.StyleCard(selfCard, 7, T.Accent, "BgInput")
 
+local selfPad = Instance.new("UIPadding", selfCard)
+selfPad.PaddingTop = UDim.new(0, 4)
+selfPad.PaddingBottom = UDim.new(0, 6)
+selfPad.PaddingLeft = UDim.new(0, 8)
+selfPad.PaddingRight = UDim.new(0, 8)
+
+local selfLayout = Instance.new("UIListLayout", selfCard)
+selfLayout.Padding = UDim.new(0, 2)
+selfLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
 local selfTitleLbl = Instance.new("TextLabel", selfCard)
-selfTitleLbl.Size = UDim2.new(1, -14, 0, 18)
-selfTitleLbl.Position = UDim2.new(0, 8, 0, 3)
+selfTitleLbl.LayoutOrder = 1
+selfTitleLbl.Size = UDim2.new(1, 0, 0, 16)
 selfTitleLbl.BackgroundTransparency = 1
 selfTitleLbl.Text = "YOU (" .. tostring(player.Name) .. ")"
 selfTitleLbl.TextColor3 = T.Accent
@@ -2354,8 +2698,9 @@ selfTitleLbl.TextXAlignment = Enum.TextXAlignment.Left
 trackLabel(selfTitleLbl, "Accent")
 
 local selfBodyLbl = Instance.new("TextLabel", selfCard)
-selfBodyLbl.Size = UDim2.new(1, -16, 1, -22)
-selfBodyLbl.Position = UDim2.new(0, 8, 0, 20)
+selfBodyLbl.LayoutOrder = 2
+selfBodyLbl.Size = UDim2.new(1, 0, 0, 16)
+selfBodyLbl.AutomaticSize = Enum.AutomaticSize.Y
 selfBodyLbl.BackgroundTransparency = 1
 selfBodyLbl.Text = "Loading stats..."
 selfBodyLbl.TextColor3 = T.TextMain
@@ -2381,18 +2726,16 @@ local specPitch = -0.25
 local isRightDragging = false
 local playerRows = {}
 
-local EFF_KEYS = {
-	"BuffEffective",
-	"ConsumableEffective",
-	"DebuffEffective",
-	"GlobalEffective",
-	"InfoEffective",
-	"InvisibleEffective",
-	"LuckEffective",
-	"PriorityEffective",
-	"StealthEffective",
-	"ToolEffective",
-	"VisionEffective",
+local EFF_SPECS = {
+	{short = "Buff", attr = "BuffEffective", labels = {"BuffEff", "Buff EFF"}},
+	{short = "Debuff", attr = "DebuffEffective", labels = {"DebuffEff", "Debuff EFF"}},
+	{short = "Global", attr = "GlobalEffective", labels = {"GlobalEff", "Global EFF"}},
+	{short = "Cons", attr = "ConsumableEffective", labels = {"ConsumableEff", "Consumable EFF"}},
+	{short = "Luck", attr = "LuckEffective", labels = {"LuckEff", "Luck EFF"}},
+	{short = "Prio", attr = "PriorityEffective", labels = {"PriorityEff", "Priority EFF"}},
+	{short = "Stealth", attr = "StealthEffective", labels = {"StealthEff", "Stealth EFF"}},
+	{short = "Tool", attr = "ToolEffective", labels = {"ToolEff", "Tool EFF"}},
+	{short = "Vision", attr = "VisionEffective", labels = {"VisionEff", "Vision EFF"}},
 }
 
 local EXTRA_KEYS = {
@@ -2436,6 +2779,59 @@ local function fmtNum(val, fallback)
 	return string.format("%.1f", n)
 end
 
+local function extractStatsFrameMap(targetPlayer)
+	local map = {}
+	local pGui = targetPlayer and targetPlayer:FindFirstChild("PlayerGui")
+	local screenGui = pGui and pGui:FindFirstChild("ScreenGui")
+	local statsFrame = screenGui and screenGui:FindFirstChild("StatsFrame")
+	local sfHolder = statsFrame and statsFrame:FindFirstChild("Holder")
+	if sfHolder then
+		for _, child in safeIpairs(sfHolder:GetChildren()) do
+			if child:IsA("TextLabel") then
+				local txt = stripRichText(child.Text)
+				if txt ~= "" then
+					map[child.Name] = txt
+					local k, v = txt:match("^(.-)%s*%-%s*(.+)$")
+					if k and v then
+						map[string.lower(k:gsub("%s+", ""))] = v
+					end
+				end
+			end
+		end
+	end
+	return map
+end
+
+local function formatEffEntry(spec, targetPlayer, sfMap)
+	local rawVal = targetPlayer and targetPlayer:GetAttribute(spec.attr)
+	local rawNum = tonumber(rawVal)
+	local rawStr = (rawVal ~= nil) and fmtNum(rawVal, "0") or "?"
+
+	local pctStr = nil
+	for _, lblName in safeIpairs(spec.labels) do
+		local entry = sfMap[lblName] or sfMap[string.lower(lblName:gsub("%s+", ""))]
+		if entry then
+			local pct = entry:match("([%+%-]?%d+%.?%d*%%)")
+			if pct then
+				pctStr = pct
+				break
+			end
+		end
+	end
+
+	if not pctStr then
+		if rawNum ~= nil then
+			local pctVal = (math.abs(rawNum) <= 1.0 and math.abs(rawNum) > 0.001) and (rawNum * 100) or (100 + rawNum)
+			pctStr = fmtNum(pctVal, "100") .. "%"
+		else
+			pctStr = "100%"
+		end
+	end
+
+	local isModified = (rawNum ~= nil and math.abs(rawNum) > 0.001) or (pctStr ~= "100%" and pctStr ~= "+100%")
+	return string.format("%s:%s (%s)", spec.short, rawStr, pctStr), isModified
+end
+
 local function collectStatusEffects(targetPlayer, char)
 	local effects = {}
 	local seen = {}
@@ -2447,7 +2843,6 @@ local function collectStatusEffects(targetPlayer, char)
 		end
 	end
 
-	-- 1. Character Head StatusBar Holder
 	local head = char and char:FindFirstChild("Head")
 	local statusBar = head and head:FindFirstChild("StatusBar")
 	local holder = statusBar and statusBar:FindFirstChild("Holder")
@@ -2461,42 +2856,18 @@ local function collectStatusEffects(targetPlayer, char)
 		end
 	end
 
-	-- 2. PlayerGui ScreenGui StatsFrame / active status labels
-	local pGui = targetPlayer and targetPlayer:FindFirstChild("PlayerGui")
-	local screenGui = pGui and pGui:FindFirstChild("ScreenGui")
-	local statsFrame = screenGui and screenGui:FindFirstChild("StatsFrame")
-	local sfHolder = statsFrame and statsFrame:FindFirstChild("Holder")
-	if sfHolder then
-		for _, child in safeIpairs(sfHolder:GetChildren()) do
-			if child:IsA("TextLabel") and child.Visible then
-				local txt = stripRichText(child.Text)
-				if txt ~= "" and not string.find(txt, "100%%") and not string.find(txt, "%-%s*0$") then
-					addEffect(txt)
-				end
-			end
-		end
-	end
-
-	-- 3. Non-zero *Effective attributes on Player
 	if targetPlayer then
-		for _, key in safeIpairs(EFF_KEYS) do
-			local v = tonumber(targetPlayer:GetAttribute(key))
-			if v and math.abs(v) > 0.001 then
-				addEffect(string.format("%s: %s", key:gsub("Effective$", "Eff"), fmtNum(v)))
-			end
-		end
-
-		-- Active boolean/string status attributes on Player
 		local okAttrs, attrs = pcall(function() return targetPlayer:GetAttributes() end)
 		if okAttrs and type(attrs) == "table" then
 			for k, v in pairs(attrs) do
 				local kl = string.lower(tostring(k))
-				if string.find(kl, "effect") or string.find(kl, "status") or string.find(kl, "buff") or string.find(kl, "debuff") then
+				if (string.find(kl, "effect") or string.find(kl, "status") or string.find(kl, "buff") or string.find(kl, "debuff"))
+					and not string.find(kl, "effective") then
 					if typeof(v) == "boolean" and v then
 						addEffect(tostring(k))
 					elseif typeof(v) == "string" and v ~= "" then
 						addEffect(tostring(k) .. "=" .. v)
-					elseif typeof(v) == "number" and math.abs(v) > 0.001 and not string.find(kl, "effective") then
+					elseif typeof(v) == "number" and math.abs(v) > 0.001 then
 						addEffect(tostring(k) .. ":" .. fmtNum(v))
 					end
 				end
@@ -2504,7 +2875,6 @@ local function collectStatusEffects(targetPlayer, char)
 		end
 	end
 
-	-- 4. Active status indicators on Character
 	if char then
 		local hum = char:FindFirstChildOfClass("Humanoid")
 		local humStatus = hum and hum:FindFirstChild("Status")
@@ -2579,36 +2949,43 @@ local function buildPlayerStatStrings(targetPlayer, char, hum, myRoot)
 	local effects = collectStatusEffects(targetPlayer, char)
 	local fxStr = (#effects > 0) and table.concat(effects, ", ") or "None"
 
-	local stamStr = string.format("STM:%s/%s", fmtNum(stam, "?"), fmtNum(maxStam, "?"))
-	if stamRegen ~= nil or stamOvl ~= nil then
-		stamStr = stamStr .. string.format(" (R:%s/O:%s)", fmtNum(stamRegen, "?"), fmtNum(stamOvl, "0"))
-	end
+	local lineMoveVitals = string.format(
+		"HP:%d/%d%s | Walk:%s | Run:%s | STM:%s/%s (R:%s/O:%s)",
+		hp, maxHp, distStr, fmtNum(walk, "?"), fmtNum(run, "?"),
+		fmtNum(stam, "?"), fmtNum(maxStam, "?"), fmtNum(stamRegen, "?"), fmtNum(stamOvl, "0")
+	)
 
-	local batStr = string.format("BAT:%s/%s", fmtNum(bat, "?"), fmtNum(maxBat, "?"))
-	if batOvl ~= nil then
-		batStr = batStr .. string.format(" (O:%s)", fmtNum(batOvl, "0"))
-	end
+	local lineBatMisc = string.format(
+		"BAT:%s/%s (O:%s) | Fear:%s | Prio:%s | Luck:%s | $%s",
+		fmtNum(bat, "?"), fmtNum(maxBat, "?"), fmtNum(batOvl, "0"),
+		fmtNum(fear, "?"), fmtNum(prio, "?"), fmtNum(luck, "?"), fmtNum(money, "?")
+	)
 
-	local coreLine1 = string.format("HP:%d/%d%s | Walk:%s | Run:%s", hp, maxHp, distStr, fmtNum(walk, "?"), fmtNum(run, "?"))
-	local coreLine2 = string.format("%s | %s", stamStr, batStr)
-	local coreLine3 = string.format("Fear:%s | Prio:%s | Luck:%s | $%s", fmtNum(fear, "?"), fmtNum(prio, "?"), fmtNum(luck, "?"), fmtNum(money, "?"))
-	local coreLine4 = "FX: " .. fxStr .. " | Bag: " .. itemsStr
+	local lineFxBag = "FX: " .. fxStr .. "\nBag: " .. itemsStr
 
 	if Hub.Players.StatMode ~= "FULL" then
-		return table.concat({coreLine1, coreLine2, coreLine3, coreLine4}, "\n"), #effects
+		return table.concat({lineMoveVitals, lineBatMisc, lineFxBag}, "\n"), #effects, false
 	end
 
-	-- FULL mode: include all *Effective multipliers and extra player attributes
-	local effParts = {}
-	if targetPlayer then
-		for _, key in safeIpairs(EFF_KEYS) do
-			local v = targetPlayer:GetAttribute(key)
-			if v ~= nil then
-				table.insert(effParts, string.format("%s:%s", key:gsub("Effective$", "Eff"), fmtNum(v, "0")))
-			end
+	local sfMap = extractStatsFrameMap(targetPlayer)
+	local effRow1 = {}
+	local effRow2 = {}
+	local anyEffMod = false
+
+	for idx, spec in safeIpairs(EFF_SPECS) do
+		local formatted, isMod = formatEffEntry(spec, targetPlayer, sfMap)
+		if isMod then anyEffMod = true end
+		if idx <= 4 then
+			table.insert(effRow1, formatted)
+		else
+			table.insert(effRow2, formatted)
 		end
 	end
-	local effLine = "EFF: " .. ((#effParts > 0) and table.concat(effParts, " | ") or "None")
+
+	local effLine = "EFF: " .. table.concat(effRow1, " | ")
+	if #effRow2 > 0 then
+		effLine = effLine .. "\n     " .. table.concat(effRow2, " | ")
+	end
 
 	local extraParts = {}
 	if targetPlayer then
@@ -2621,7 +2998,7 @@ local function buildPlayerStatStrings(targetPlayer, char, hum, myRoot)
 	end
 	local extraLine = "EXTRA: " .. ((#extraParts > 0) and table.concat(extraParts, " | ") or "None")
 
-	return table.concat({coreLine1, coreLine2, coreLine3, coreLine4, effLine, extraLine}, "\n"), #effects
+	return table.concat({lineMoveVitals, lineBatMisc, effLine, lineFxBag, extraLine}, "\n"), #effects, anyEffMod
 end
 
 local function getTargetAnchor(targetPlayer)
@@ -2704,11 +3081,10 @@ local function refreshPlayerList()
 	local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
 	local myRoot = myChar and (myChar:FindFirstChild("HumanoidRootPart") or myChar.PrimaryPart)
 
-	-- Update pinned YOU card
-	local selfText = buildPlayerStatStrings(player, myChar, myHum, myRoot)
+	local selfText, selfFxCount, selfEffMod = buildPlayerStatStrings(player, myChar, myHum, myRoot)
 	selfBodyLbl.Text = selfText
 	selfBodyLbl.TextSize = expanded and 11 or 10
-	selfCard.Size = UDim2.new(1, 0, 0, isFull and 106 or (expanded and 84 or 72))
+	selfBodyLbl.TextColor3 = (selfFxCount > 0 or selfEffMod) and T.Warning or T.TextMain
 
 	for p, row in pairs(playerRows) do
 		if not p or not p.Parent then
@@ -2734,13 +3110,23 @@ local function refreshPlayerList()
 			local row = playerRows[p]
 			if not row then
 				local holder = Instance.new("Frame", playerListContainer)
-				holder.Size = UDim2.new(1, 0, 0, 48)
+				holder.Size = UDim2.new(1, 0, 0, 0)
+				holder.AutomaticSize = Enum.AutomaticSize.Y
 				holder.BackgroundColor3 = T.BgCard
 				Hub.StyleCard(holder, 6, T.Border, "BgCard")
 
-				local nameLbl = Instance.new("TextLabel", holder)
-				nameLbl.Size = UDim2.new(1, -82, 0, 20)
-				nameLbl.Position = UDim2.new(0, 8, 0, 4)
+				local pad = Instance.new("UIPadding", holder)
+				pad.PaddingTop = UDim.new(0, 4)
+				pad.PaddingBottom = UDim.new(0, 6)
+				pad.PaddingLeft = UDim.new(0, 8)
+				pad.PaddingRight = UDim.new(0, 8)
+
+				local topRow = Instance.new("Frame", holder)
+				topRow.Size = UDim2.new(1, 0, 0, 20)
+				topRow.BackgroundTransparency = 1
+
+				local nameLbl = Instance.new("TextLabel", topRow)
+				nameLbl.Size = UDim2.new(1, -74, 1, 0)
 				nameLbl.BackgroundTransparency = 1
 				nameLbl.Text = tostring(p.Name) .. " (" .. tostring(p.DisplayName) .. ")"
 				nameLbl.TextColor3 = T.TextMain
@@ -2749,9 +3135,15 @@ local function refreshPlayerList()
 				nameLbl.TextXAlignment = Enum.TextXAlignment.Left
 				trackLabel(nameLbl, "TextMain")
 
+				local specBtn = Hub.MakeButton(topRow, "SPECTATE", T.BgHeader, T.TextSub)
+				specBtn.Size = UDim2.new(0, 68, 1, 0)
+				specBtn.Position = UDim2.new(1, -68, 0, 0)
+				specBtn.TextSize = 9
+
 				local infoLbl = Instance.new("TextLabel", holder)
-				infoLbl.Size = UDim2.new(1, -16, 1, -26)
-				infoLbl.Position = UDim2.new(0, 8, 0, 24)
+				infoLbl.Size = UDim2.new(1, 0, 0, 16)
+				infoLbl.Position = UDim2.new(0, 0, 0, 22)
+				infoLbl.AutomaticSize = Enum.AutomaticSize.Y
 				infoLbl.BackgroundTransparency = 1
 				infoLbl.Text = "Loading..."
 				infoLbl.TextColor3 = T.TextSub
@@ -2761,11 +3153,6 @@ local function refreshPlayerList()
 				infoLbl.TextXAlignment = Enum.TextXAlignment.Left
 				infoLbl.TextYAlignment = Enum.TextYAlignment.Top
 				trackLabel(infoLbl, "TextSub")
-
-				local specBtn = Hub.MakeButton(holder, "SPECTATE", T.BgHeader, T.TextSub)
-				specBtn.Size = UDim2.new(0, 68, 0, 20)
-				specBtn.Position = UDim2.new(1, -74, 0, 4)
-				specBtn.TextSize = 9
 
 				row = {holder = holder, nameLbl = nameLbl, infoLbl = infoLbl, specBtn = specBtn}
 				playerRows[p] = row
@@ -2801,15 +3188,14 @@ local function refreshPlayerList()
 
 			local char = p.Character
 			local hum = char and char:FindFirstChildOfClass("Humanoid")
-			local fullText, fxCount = buildPlayerStatStrings(p, char, hum, myRoot)
+			local fullText, fxCount, effMod = buildPlayerStatStrings(p, char, hum, myRoot)
 
 			row.nameLbl.TextSize = expanded and 11 or 10
 			row.infoLbl.TextSize = expanded and 10 or 9
-			row.infoLbl.TextColor3 = (fxCount > 0) and T.Warning or T.TextSub
+			row.infoLbl.TextColor3 = (fxCount > 0 or effMod) and T.Warning or T.TextSub
 
 			if expanded or isFull then
 				row.infoLbl.Text = fullText
-				row.holder.Size = UDim2.new(1, 0, 0, isFull and 112 or 86)
 			else
 				local hp = hum and math.floor(hum.Health) or 0
 				local maxHp = hum and math.floor(hum.MaxHealth) or 100
@@ -2818,7 +3204,6 @@ local function refreshPlayerList()
 				local stam = fmtNum(p:GetAttribute("Stamina"), "?")
 				local maxStam = fmtNum(p:GetAttribute("MaxStamina"), "?")
 				row.infoLbl.Text = string.format("HP:%d/%d | Walk:%s Run:%s | STM:%s/%s | FX:%d", hp, maxHp, walk, run, stam, maxStam, fxCount)
-				row.holder.Size = UDim2.new(1, 0, 0, 50)
 			end
 		end
 	end
@@ -3181,146 +3566,137 @@ makeRgbInput(50, "Accent RGB (e.g. 99, 132, 255)", function(col, r, g, b)
 	T.AccentSoft = Color3.fromRGB(math.clamp(r * 0.35, 0, 255), math.clamp(g * 0.35, 0, 255), math.clamp(b * 0.35, 0, 255))
 end)
 
-makeRgbInput(72, "Main BG RGB (e.g. 19, 21, 27)", function(col)
+makeRgbInput(74, "BgMain RGB (e.g. 19, 21, 27)", function(col)
 	T.BgMain = col
 end)
 
-makeRgbInput(94, "Card BG RGB (e.g. 27, 30, 39)", function(col)
-	T.BgCard = col
+makeRgbInput(96, "TextMain RGB (e.g. 238, 241, 248)", function(col)
+	T.TextMain = col
 end)
 
-local kbHeaderCard = Instance.new("Frame", guideScroll)
-kbHeaderCard.Size = UDim2.new(1, 0, 0, 24)
-kbHeaderCard.BackgroundColor3 = T.BgCard
-Hub.StyleCard(kbHeaderCard, 6, T.Border, "BgCard")
+local bindCard = Instance.new("Frame", guideScroll)
+bindCard.Size = UDim2.new(1, 0, 0, 0)
+bindCard.AutomaticSize = Enum.AutomaticSize.Y
+bindCard.BackgroundColor3 = T.BgCard
+Hub.StyleCard(bindCard, 6, T.Border, "BgCard")
 
-local kbHeaderLbl = Instance.new("TextLabel", kbHeaderCard)
-kbHeaderLbl.Size = UDim2.new(1, -16, 1, 0)
-kbHeaderLbl.Position = UDim2.new(0, 8, 0, 0)
-kbHeaderLbl.BackgroundTransparency = 1
-kbHeaderLbl.Text = "CUSTOMIZABLE KEYBINDS (Click button to rebind)"
-kbHeaderLbl.TextColor3 = T.Accent
-kbHeaderLbl.Font = Enum.Font.GothamBold
-kbHeaderLbl.TextSize = 10
-kbHeaderLbl.TextXAlignment = Enum.TextXAlignment.Left
-trackLabel(kbHeaderLbl, "Accent")
+local bindLayout = Instance.new("UIListLayout", bindCard)
+bindLayout.Padding = UDim.new(0, 4)
 
-local keybindsContainer = Instance.new("Frame", guideScroll)
-keybindsContainer.Size = UDim2.new(1, 0, 0, 0)
-keybindsContainer.AutomaticSize = Enum.AutomaticSize.Y
-keybindsContainer.BackgroundTransparency = 1
-Instance.new("UIListLayout", keybindsContainer).Padding = UDim.new(0, 4)
+local bindPad = Instance.new("UIPadding", bindCard)
+bindPad.PaddingTop = UDim.new(0, 6)
+bindPad.PaddingBottom = UDim.new(0, 6)
+bindPad.PaddingLeft = UDim.new(0, 8)
+bindPad.PaddingRight = UDim.new(0, 8)
 
-local bindingAction = nil
-local bindingButton = nil
+local bindTitle = Instance.new("TextLabel", bindCard)
+bindTitle.Size = UDim2.new(1, 0, 0, 18)
+bindTitle.BackgroundTransparency = 1
+bindTitle.Text = "CUSTOMIZABLE KEYBINDS (CLICK TO REBIND)"
+bindTitle.TextColor3 = T.Accent
+bindTitle.Font = Enum.Font.GothamBold
+bindTitle.TextSize = 10
+bindTitle.TextXAlignment = Enum.TextXAlignment.Left
+trackLabel(bindTitle, "Accent")
 
-local keybindLabels = {
-	{name = "ToggleMenu", label = "Toggle Main Window"},
-	{name = "EntityESP", label = "Toggle Entity ESP"},
-	{name = "Shield", label = "Toggle Repulsion Shield"},
-	{name = "ButtonESP", label = "Toggle Button ESP"},
-	{name = "AutoButtons", label = "Toggle Safe Auto-Buttons"},
-	{name = "Radar", label = "Toggle Entity Radar"},
-	{name = "ItemGrab", label = "Toggle Safe Item Grab"},
-	{name = "AutoDig", label = "Toggle Memory Auto-Dig"},
-	{name = "CatQuest", label = "Toggle Cat Quest Cycle"},
-	{name = "SpeedBoost", label = "Toggle Speed Boost"},
-	{name = "Vitals", label = "Toggle Inf Vitals / Zero Fear"},
-	{name = "Vision", label = "Toggle Clear Vision"},
-	{name = "Shutdown", label = "Shutdown / Unload Hub"},
+local listeningBindName = nil
+local bindButtons = {}
+
+local bindOrder = {
+	{"ToggleMenu", "Toggle Hub UI"},
+	{"EntityESP", "Cycle Entity ESP"},
+	{"Shield", "Toggle Shield"},
+	{"ButtonESP", "Toggle Button ESP"},
+	{"AutoButtons", "Safe Auto-Buttons"},
+	{"Radar", "Toggle Entity Radar"},
+	{"ItemGrab", "Safe Item Grab"},
+	{"AutoDig", "Memory Auto-Dig"},
+	{"CatQuest", "Cat Quest Cycle"},
+	{"SpeedBoost", "Speed Boost"},
+	{"Vitals", "Vitals (Stam/Bat/Fear)"},
+	{"Vision", "Clear Vision"},
+	{"Shutdown", "Shutdown Hub"},
 }
 
-for _, kb in safeIpairs(keybindsContainer:GetChildren()) do
-	if kb:IsA("Frame") then kb:Destroy() end
-end
-
-for _, info in safeIpairs(keybindLabels) do
-	local row = Instance.new("Frame", keybindsContainer)
-	row.Size = UDim2.new(1, 0, 0, 26)
+for _, pair in safeIpairs(bindOrder) do
+	local bindKey, labelStr = pair[1], pair[2]
+	local row = Instance.new("Frame", bindCard)
+	row.Size = UDim2.new(1, 0, 0, 22)
 	row.BackgroundTransparency = 1
 
 	local lbl = Instance.new("TextLabel", row)
-	lbl.Size = UDim2.new(0.6, 0, 1, 0)
-	lbl.Position = UDim2.new(0, 4, 0, 0)
+	lbl.Size = UDim2.new(1, -92, 1, 0)
 	lbl.BackgroundTransparency = 1
-	lbl.Text = info.label
+	lbl.Text = labelStr
 	lbl.TextColor3 = T.TextSub
 	lbl.Font = Enum.Font.GothamMedium
 	lbl.TextSize = 10
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
 	trackLabel(lbl, "TextSub")
 
-	local btn = Hub.MakeButton(row, tostring(Hub.Keybinds[info.name].Name), T.BgCard, T.TextMain)
-	btn.Size = UDim2.new(0.4, 0, 1, 0)
-	btn.Position = UDim2.new(0.6, 0, 0, 0)
-	btn.TextSize = 10
+	local btn = Hub.MakeButton(row, tostring(Hub.Keybinds[bindKey].Name), T.BgInput, T.TextMain)
+	btn.Size = UDim2.new(0, 86, 1, 0)
+	btn.Position = UDim2.new(1, -86, 0, 0)
+	btn.TextSize = 9
+	bindButtons[bindKey] = btn
 
 	btn.MouseButton1Click:Connect(function()
-		if bindingAction then return end
-		bindingAction = info.name
-		bindingButton = btn
-		btn.Text = "PRESS ANY KEY..."
+		listeningBindName = bindKey
+		btn.Text = "Press key..."
 		btn.BackgroundColor3 = T.Warning
+		Hub.Log("DETAILED", "BINDS", "Listening for new key for " .. labelStr)
 	end)
 end
 
-Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gp)
+Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if not Hub.Alive then return end
-	if bindingAction and bindingButton then
-		if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
-			Hub.Keybinds[bindingAction] = input.KeyCode
-			bindingButton.Text = tostring(input.KeyCode.Name)
-			bindingButton.BackgroundColor3 = T.BgCard
-			Hub.Log("BASIC", "SYSTEM", string.format("Keybind for %s updated to %s", bindingAction, input.KeyCode.Name))
+
+	if listeningBindName then
+		if input.UserInputType == Enum.UserInputType.Keyboard then
+			local key = input.KeyCode
+			Hub.Keybinds[listeningBindName] = key
+			local btn = bindButtons[listeningBindName]
+			if btn then
+				btn.Text = tostring(key.Name)
+				btn.BackgroundColor3 = T.BgInput
+			end
+			Hub.Log("BASIC", "BINDS", string.format("Bound %s -> %s", listeningBindName, key.Name))
+			listeningBindName = nil
 			Hub.SaveConfig()
-			bindingAction = nil
-			bindingButton = nil
 		end
 		return
 	end
 
-	if input.KeyCode == Enum.KeyCode.Escape and Hub.Boost.EscGuardOn then
-		task.defer(function()
-			local newGui = playerGui:FindFirstChild("NewGuiV2")
-			local inv = newGui and newGui:FindFirstChild("InventoryFrame")
-			if inv then inv.Visible = false end
-		end)
-		return
-	end
+	if gameProcessed or UserInputService:GetFocusedTextBox() then return end
 
-	if gp then return end
-	local k = input.KeyCode
-
-	if k == Hub.Keybinds.ToggleMenu then
-		Hub.MainWindow.Visible = not Hub.MainWindow.Visible
-	elseif k == Hub.Keybinds.EntityESP then
+	local kc = input.KeyCode
+	if kc == Hub.Keybinds.ToggleMenu then
+		main.Visible = not main.Visible
+	elseif kc == Hub.Keybinds.EntityESP then
 		Hub.Round.CycleEntityESP()
-	elseif k == Hub.Keybinds.Shield then
+	elseif kc == Hub.Keybinds.Shield then
 		Hub.Round.ToggleShield()
-	elseif k == Hub.Keybinds.ButtonESP then
+	elseif kc == Hub.Keybinds.ButtonESP then
 		Hub.Round.ToggleButtonESP()
-	elseif k == Hub.Keybinds.AutoButtons then
+	elseif kc == Hub.Keybinds.AutoButtons then
 		Hub.Round.ToggleAutoButtons()
-	elseif k == Hub.Keybinds.Radar then
+	elseif kc == Hub.Keybinds.Radar then
 		Hub.Round.ToggleRadar()
-	elseif k == Hub.Keybinds.ItemGrab then
+	elseif kc == Hub.Keybinds.ItemGrab then
 		Hub.Items.ToggleCollect()
-	elseif k == Hub.Keybinds.AutoDig then
+	elseif kc == Hub.Keybinds.AutoDig then
 		Hub.Lobby.ToggleAutoDig()
-	elseif k == Hub.Keybinds.CatQuest then
+	elseif kc == Hub.Keybinds.CatQuest then
 		Hub.Lobby.ToggleAutoCat()
-	elseif k == Hub.Keybinds.SpeedBoost then
+	elseif kc == Hub.Keybinds.SpeedBoost then
 		Hub.Boost.ToggleSpeed()
-	elseif k == Hub.Keybinds.Vitals then
+	elseif kc == Hub.Keybinds.Vitals then
 		Hub.Boost.ToggleVitals()
-	elseif k == Hub.Keybinds.Vision then
+	elseif kc == Hub.Keybinds.Vision then
 		Hub.Boost.ToggleVision()
-	elseif k == Hub.Keybinds.Shutdown then
+	elseif kc == Hub.Keybinds.Shutdown then
 		Hub.Shutdown()
 	end
 end))
 
--- Apply saved/loaded theme once all UI elements exist
-Hub.ApplyTheme(Hub.ThemePreset, true)
-
-Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 assembled with Hub.Refs dynamic theme & persistence!")
+Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 (v7) initialized successfully.")
