@@ -1,5 +1,5 @@
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 1 OF 7: CORE_ENGINE_AND_CONSOLE
+-- MASTER DEV HUB v2.0 (v10 FULL MERGE) | PART 1: CORE_ENGINE_AND_SAFETY
 -- ============================================================================
 if _G.MasterHubShutdown then
 	pcall(_G.MasterHubShutdown)
@@ -12,6 +12,7 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local VirtualInputManager = game:GetService("VirtualInputManager")
+local VirtualUser = game:GetService("VirtualUser")
 local TextChatService = game:GetService("TextChatService")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
@@ -88,16 +89,37 @@ local Hub = {
 		WalkSpeed = 16,
 		StaminaRegen = 1,
 		SafeRadius = 20,
+		ButtonSafeDist = 28,
+		ItemSafeDist = 22,
+		ShieldTriggerDist = 20,
 		DigDelay = 0.85,
 	},
 	Config = {
 		WalkSpeed = 36,
 		StaminaRegen = 15,
 		SafeRadius = 20,
+		ButtonSafeDist = 28,
+		ItemSafeDist = 22,
+		ShieldTriggerDist = 20,
 		DigDelay = 0.85,
+		MoveMode = "TELEPORT", -- "TELEPORT" | "TWEEN" | "WALK"
+		ShopFilter = "ALL", -- "ALL" | "SCRAP" | "TOKENS"
+		LureItemPolicy = "SAFE COLLECT", -- "SKIP" | "SAFE COLLECT" | "NORMAL"
+		DebuffMoveLock = true,
+		AntiAfkEnabled = false,
+		AntiAfkIntervalSec = 540, -- 9 minutes
+		GuardedButtonCooldownSec = 8,
 	},
 
-	-- Default Customizable Keybinds
+	-- Runtime v10 State
+	Runtime = {
+		ActiveMoveCount = 0,
+		ActiveDebuffLock = false,
+		SavedMovement = nil,
+		GuardedButtons = {},
+	},
+
+	-- Default Customizable Keybinds (plus [N] Anti-AFK)
 	Keybinds = {
 		ToggleMenu = Enum.KeyCode.RightShift,
 		EntityESP = Enum.KeyCode.X,
@@ -108,6 +130,7 @@ local Hub = {
 		ItemGrab = Enum.KeyCode.L,
 		AutoDig = Enum.KeyCode.P,
 		CatQuest = Enum.KeyCode.K,
+		AntiAfk = Enum.KeyCode.N,
 		SpeedBoost = Enum.KeyCode.I,
 		Vitals = Enum.KeyCode.O,
 		Vision = Enum.KeyCode.J,
@@ -182,6 +205,10 @@ function Hub.RemoveHighlight(key)
 end
 
 function Hub.RestoreCamera(savedCF)
+	if Hub.Spectator and Hub.Spectator.Active then
+		Hub.Spectator.Active = false
+		Hub.Spectator.Target = nil
+	end
 	camera.CameraType = Enum.CameraType.Custom
 	local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
 	if hum then camera.CameraSubject = hum end
@@ -192,11 +219,11 @@ function Hub.UnfreezeCharacter(char)
 	if not char then return end
 	local root = char:FindFirstChild("HumanoidRootPart")
 	local hum = char:FindFirstChildOfClass("Humanoid")
-	if root then
+	if root and not Hub.Runtime.ActiveDebuffLock then
 		root.Anchored = false
 		root.AssemblyLinearVelocity = Vector3.zero
 	end
-	if hum then
+	if hum and not Hub.Runtime.ActiveDebuffLock then
 		hum.PlatformStand = false
 		if hum.WalkSpeed == 0 then
 			hum.WalkSpeed = player:GetAttribute("WalkSpeed") or 16
@@ -214,19 +241,22 @@ end
 
 function Hub.SafeTeleport(char, targetCF)
 	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not (char and root) then return end
+	if not (char and root) or Hub.Runtime.ActiveDebuffLock then return end
+	Hub.Runtime.ActiveMoveCount += 1
 	Hub.UnfreezeCharacter(char)
 	char:PivotTo(targetCF)
 	task.wait(0.12)
 	Hub.UnfreezeCharacter(char)
 	char:PivotTo(targetCF)
+	Hub.Runtime.ActiveMoveCount = math.max(0, Hub.Runtime.ActiveMoveCount - 1)
 end
 
 function Hub.SmoothTeleport(char, targetCF, duration)
 	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not (char and root) then return end
+	if not (char and root) or Hub.Runtime.ActiveDebuffLock then return end
 
 	duration = duration or 0.35
+	Hub.Runtime.ActiveMoveCount += 1
 	Hub.UnfreezeCharacter(char)
 	root.Anchored = true
 
@@ -251,6 +281,37 @@ function Hub.SmoothTeleport(char, targetCF, duration)
 	root.Anchored = false
 	Hub.UnfreezeCharacter(char)
 	char:PivotTo(targetCF)
+	Hub.Runtime.ActiveMoveCount = math.max(0, Hub.Runtime.ActiveMoveCount - 1)
+end
+
+function Hub.MoveByMode(char, targetCF)
+	if not char or Hub.Runtime.ActiveDebuffLock then return false end
+	local mode = Hub.Config.MoveMode or "TELEPORT"
+	if mode == "TWEEN" then
+		local root = char:FindFirstChild("HumanoidRootPart")
+		local dist = root and (root.Position - targetCF.Position).Magnitude or 10
+		Hub.SmoothTeleport(char, targetCF, math.clamp(dist / 45, 0.08, 0.85))
+		return true
+	elseif mode == "WALK" then
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		local root = char:FindFirstChild("HumanoidRootPart")
+		if hum and root then
+			Hub.Runtime.ActiveMoveCount += 1
+			hum:MoveTo(targetCF.Position)
+			local t = 0
+			while Hub.Alive and not Hub.Runtime.ActiveDebuffLock and t < 4.0 do
+				if (root.Position - targetCF.Position).Magnitude <= 3.5 then
+					break
+				end
+				task.wait(0.08)
+				t += 0.08
+			end
+			Hub.Runtime.ActiveMoveCount = math.max(0, Hub.Runtime.ActiveMoveCount - 1)
+			return true
+		end
+	end
+	Hub.SafeTeleport(char, targetCF)
+	return true
 end
 
 -- Event-Driven Workspace Cache
@@ -320,10 +381,10 @@ function Hub.TriggerPrompt(prompt, abortCheckFn)
 	return true
 end
 
-function Hub.IsPositionSafe(checkPos, ignoreObj)
+function Hub.IsPositionSafe(checkPos, ignoreObj, customRadius)
 	local entities = Workspace:FindFirstChild("Entities")
 	if not entities then return true end
-	local radius = Hub.Config.SafeRadius or 20
+	local radius = customRadius or Hub.Config.SafeRadius or 20
 
 	for _, ent in safeIpairs(entities:GetChildren()) do
 		local eye = ent:IsA("Model") and (ent:FindFirstChild("Head") or ent.PrimaryPart or ent:FindFirstChild("HumanoidRootPart")) or ent
@@ -343,16 +404,204 @@ function Hub.IsPositionSafe(checkPos, ignoreObj)
 	return true
 end
 
-function Hub.ResetAllStats()
-	for k, v in pairs(Hub.Defaults) do
-		Hub.Config[k] = v
+local function findClearSurfaceNear(basePos, yOffset, maxUp, maxDown)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = {player.Character}
+
+	local upCheck = Workspace:Raycast(basePos + Vector3.new(0, 1, 0), Vector3.new(0, (maxUp or 14) + math.max(0, yOffset), 0), params)
+	local ceilY = upCheck and (upCheck.Position.Y - 3.2) or (basePos.Y + (maxUp or 14) + math.max(0, yOffset))
+
+	local probeOrigin = Vector3.new(basePos.X, math.min(basePos.Y + yOffset + 4, ceilY), basePos.Z)
+	local downHit = Workspace:Raycast(probeOrigin, Vector3.new(0, -(maxDown or 36), 0), params)
+	if downHit then
+		local safeY = math.min(downHit.Position.Y + 3.1, ceilY)
+		return CFrame.new(basePos.X, safeY, basePos.Z)
 	end
-	for _, resetFn in safeIpairs(Hub.ResetCallbacks) do
-		pcall(resetFn)
-	end
-	Hub.Log("BASIC", "SYSTEM", "All stats & modifiers reset to game defaults.")
+	return nil
 end
 
+function Hub.FindSafestReturnCFrame(startCF, anchors, customRadius)
+	local radius = customRadius or Hub.Config.SafeRadius or 20
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	startCF = startCF or (root and root.CFrame) or CFrame.identity
+
+	-- Tier 1: Original position
+	if Hub.IsPositionSafe(startCF.Position, nil, radius) then
+		return startCF
+	end
+
+	-- Tier 2A: Safe button/item anchors
+	if type(anchors) == "table" then
+		for i = #anchors, 1, -1 do
+			local cf = anchors[i]
+			if typeof(cf) == "CFrame" and Hub.IsPositionSafe(cf.Position, nil, radius) then
+				return cf
+			end
+		end
+	end
+
+	-- Tier 2B: Height-shifted original spot (+Y / -Y with clearance)
+	for _, dy in ipairs({10, 18, -10, -18}) do
+		local shifted = findClearSurfaceNear(startCF.Position, dy, 12, 20)
+		if shifted and Hub.IsPositionSafe(shifted.Position, nil, radius * 0.85) then
+			return shifted
+		end
+	end
+
+	-- Tier 3: Furthest walkable / elevated floor around start position
+	local bestFloor = nil
+	local bestThreatDist = -1
+	local entities = Workspace:FindFirstChild("Entities")
+	for _, r in ipairs({18, 32, 46}) do
+		for deg = 0, 315, 45 do
+			local rad = math.rad(deg)
+			local testOrigin = startCF.Position + Vector3.new(math.cos(rad) * r, 6, math.sin(rad) * r)
+			local floorCF = findClearSurfaceNear(testOrigin, 8, 18, 40)
+			if floorCF and Hub.IsPositionSafe(floorCF.Position, nil, radius * 0.7) then
+				local minD = math.huge
+				if entities then
+					for _, ent in safeIpairs(entities:GetChildren()) do
+						local eRoot = ent:IsA("Model") and (ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart) or ent
+						if eRoot and eRoot:IsA("BasePart") then
+							minD = math.min(minD, (floorCF.Position - eRoot.Position).Magnitude)
+						end
+					end
+				end
+				if minD > bestThreatDist then
+					bestThreatDist = minD
+					bestFloor = floorCF
+				end
+			end
+		end
+	end
+	if bestFloor then
+		return bestFloor
+	end
+
+	-- Tier 4: Temporary above-map / outside offset hold (ceiling-checked)
+	local aboveHold = findClearSurfaceNear(startCF.Position, 24, 30, 8)
+	if aboveHold then
+		return aboveHold
+	end
+	return CFrame.new(startCF.Position + Vector3.new(0, 22, 0))
+end
+
+-- Trance / Ashen / Lure Debuff Detection & Lock
+local PULL_DEBUFF_NAMES = {
+	trance = true,
+	ashen = true,
+	lure = true,
+}
+
+local function isGuiOrEffectActive(obj)
+	if not obj or not obj.Parent then return false end
+	if obj:IsA("GuiObject") then return obj.Visible end
+	if obj:IsA("LayerCollector") or obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Light") then
+		return obj.Enabled
+	end
+	return true
+end
+
+function Hub.HasActivePullDebuff()
+	local char = player.Character
+	if not char then return false end
+
+	local head = char:FindFirstChild("Head")
+	if head then
+		local luredFace = head:FindFirstChild("LuredFace")
+		if luredFace and isGuiOrEffectActive(luredFace) then return true end
+		local statusBar = head:FindFirstChild("StatusBar")
+		local holder = statusBar and statusBar:FindFirstChild("Holder")
+		local luredBadge = holder and holder:FindFirstChild("Lured")
+		if luredBadge and isGuiOrEffectActive(luredBadge) then return true end
+	end
+
+	for k, v in pairs(char:GetAttributes()) do
+		if v and PULL_DEBUFF_NAMES[string.lower(tostring(k))] then return true end
+	end
+	for k, v in pairs(player:GetAttributes()) do
+		if v and PULL_DEBUFF_NAMES[string.lower(tostring(k))] then return true end
+	end
+
+	for _, container in ipairs({char, playerGui}) do
+		for _, desc in safeIpairs(container:GetDescendants()) do
+			if PULL_DEBUFF_NAMES[string.lower(desc.Name)] and isGuiOrEffectActive(desc) then
+				return true
+			end
+			if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and isGuiOrEffectActive(desc) then
+				local t = string.lower(tostring(desc.Text or ""))
+				if t == "trance" or t == "ashen" or t == "lure" then
+					return true
+				end
+			end
+		end
+	end
+
+	return false
+end
+
+function Hub.SetDebuffLock(locked)
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+
+	if locked then
+		if not Hub.Runtime.SavedMovement and hum then
+			Hub.Runtime.SavedMovement = {
+				WalkSpeed = hum.WalkSpeed,
+				JumpPower = hum.JumpPower,
+				UseJumpPower = hum.UseJumpPower,
+				AutoRotate = hum.AutoRotate,
+			}
+		end
+		if hum then
+			hum.WalkSpeed = 0
+			hum.JumpPower = 0
+			hum.AutoRotate = false
+			hum:Move(Vector3.zero, false)
+		end
+		if root then
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
+			root.Anchored = true
+		end
+		Hub.Runtime.ActiveDebuffLock = true
+	else
+		Hub.Runtime.ActiveDebuffLock = false
+		if root then
+			root.Anchored = false
+		end
+		if hum then
+			local saved = Hub.Runtime.SavedMovement
+			hum.AutoRotate = (saved and saved.AutoRotate ~= nil) and saved.AutoRotate or true
+			hum.WalkSpeed = (saved and saved.WalkSpeed) or (player:GetAttribute("WalkSpeed") or 16)
+			if saved and saved.UseJumpPower ~= nil then
+				hum.UseJumpPower = saved.UseJumpPower
+			end
+			hum.JumpPower = (saved and saved.JumpPower) or 50
+		end
+		Hub.Runtime.SavedMovement = nil
+	end
+end
+
+function Hub.IsItemLureImbued(item)
+	if not item then return false end
+	if item:GetAttribute("AnglerTrap") == true then return true end
+	for _, desc in safeIpairs(item:GetDescendants()) do
+		if desc:IsA("ParticleEmitter") and desc.Name == "AnglerTrapParticle" and desc.Enabled then
+			return true
+		end
+		if desc:GetAttribute("AnglerTrap") == true then
+			return true
+		end
+	end
+	return false
+end
+-- ============================================================================
+-- MASTER DEV HUB v2.0 (v10 FULL MERGE) | PART 2: CONFIG, UI SHELL & ROUND TAB
+-- ============================================================================
 local CONFIG_FILE = "MasterDevHubV2_Config.json"
 
 function Hub.SaveConfig()
@@ -430,11 +679,22 @@ end
 
 Hub.LoadConfig()
 
+function Hub.ResetAllStats()
+	for k, v in pairs(Hub.Defaults) do
+		Hub.Config[k] = v
+	end
+	for _, resetFn in safeIpairs(Hub.ResetCallbacks) do
+		pcall(resetFn)
+	end
+	Hub.Log("BASIC", "SYSTEM", "All stats & modifiers reset to game defaults.")
+end
+
 function Hub.Shutdown()
 	if not Hub.Alive then return end
 	Hub.SaveConfig()
 	Hub.Alive = false
 	Hub.LobbyLock = nil
+	Hub.SetDebuffLock(false)
 	if Hub.Lobby then
 		Hub.Lobby.AutoDigOn = false
 		Hub.Lobby.AutoCatOn = false
@@ -442,6 +702,7 @@ function Hub.Shutdown()
 	if Hub.Round then
 		Hub.Round.AutoButtonsOn = false
 		Hub.Round.VendingEspOn = false
+		Hub.Round.ShopEspOn = false
 	end
 	if Hub.Items then
 		Hub.Items.Collecting = false
@@ -451,11 +712,15 @@ function Hub.Shutdown()
 		pcall(fn)
 	end
 	for _, conn in safeIpairs(Hub.Connections) do
-		if conn and conn.Connected then conn:Disconnect() end
+		if typeof(conn) == "RBXScriptConnection" and conn.Connected then
+			conn:Disconnect()
+		elseif type(conn) == "thread" then
+			pcall(task.cancel, conn)
+		end
 	end
 	table.clear(Hub.Connections)
 
-	for key, hl in pairs(Hub.Highlights) do
+	for _, hl in pairs(Hub.Highlights) do
 		if hl and hl.Parent then hl:Destroy() end
 	end
 	table.clear(Hub.Highlights)
@@ -479,7 +744,7 @@ end
 _G.MasterHubShutdown = Hub.Shutdown
 
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 2A: UI_SHELL_AND_THEME_REGISTRY
+-- UI SHELL, THEME REGISTRY, TABS & CONSOLE
 -- ============================================================================
 local T = Hub.Theme
 local R = Hub.Refs
@@ -543,6 +808,35 @@ function Hub.MakeButton(parent, text, bgColor, textColor)
 	Hub.StyleCard(btn, 6, T.Border)
 	table.insert(R.Buttons, btn)
 	return btn
+end
+
+function Hub.RenderCompactList(container, entries, emptyText, rowHeight, makeRowFn)
+	for _, ch in safeIpairs(container:GetChildren()) do
+		if ch:IsA("Frame") or ch:IsA("TextLabel") then
+			ch:Destroy()
+		end
+	end
+
+	local count = type(entries) == "table" and #entries or 0
+	if count == 0 then
+		local emptyLbl = Instance.new("TextLabel", container)
+		emptyLbl.Name = "SingleEmptyState"
+		emptyLbl.Size = UDim2.new(1, 0, 0, 20)
+		emptyLbl.BackgroundTransparency = 1
+		emptyLbl.Text = emptyText or "None detected."
+		emptyLbl.TextColor3 = T.TextMuted
+		emptyLbl.Font = Enum.Font.Code
+		emptyLbl.TextSize = 9
+		emptyLbl.TextXAlignment = Enum.TextXAlignment.Left
+		return
+	end
+
+	for idx, entry in ipairs(entries) do
+		local row = makeRowFn(entry, idx, rowHeight or 24)
+		if row then
+			row.Parent = container
+		end
+	end
 end
 
 Hub.ThemePresets = {
@@ -666,7 +960,7 @@ function Hub.CreateNumberControl(parent, labelText, configKey, minVal, maxVal, o
 	box.Position = UDim2.new(1, -118, 0.5, -11)
 	box.BackgroundColor3 = T.BgInput
 	box.Text = tostring(Hub.Config[configKey])
-	box.PlaceholderText = tostring(Hub.Defaults[configKey])
+	box.PlaceholderText = tostring(Hub.Defaults[configKey] or Hub.Config[configKey])
 	box.TextColor3 = T.TextMain
 	box.Font = Enum.Font.Code
 	box.TextSize = 11
@@ -695,7 +989,7 @@ function Hub.CreateNumberControl(parent, labelText, configKey, minVal, maxVal, o
 
 	box.FocusLost:Connect(function() applyValue(box.Text) end)
 	rst.MouseButton1Click:Connect(function()
-		local def = Hub.Defaults[configKey]
+		local def = Hub.Defaults[configKey] or Hub.Config[configKey]
 		Hub.Config[configKey] = def
 		box.Text = tostring(def)
 		Hub.Log("DETAILED", "CONFIG", string.format("%s reset to default (%s)", labelText, tostring(def)))
@@ -704,7 +998,7 @@ function Hub.CreateNumberControl(parent, labelText, configKey, minVal, maxVal, o
 	end)
 
 	table.insert(Hub.ResetCallbacks, function()
-		box.Text = tostring(Hub.Defaults[configKey])
+		box.Text = tostring(Hub.Defaults[configKey] or Hub.Config[configKey])
 	end)
 	return row, box
 end
@@ -728,7 +1022,7 @@ local titleLbl = Instance.new("TextLabel", header)
 titleLbl.Size = UDim2.new(1, -210, 1, 0)
 titleLbl.Position = UDim2.new(0, 12, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "MASTER DEV HUB v2.0"
+titleLbl.Text = "MASTER DEV HUB v2.0 (v10)"
 titleLbl.TextColor3 = T.TextMain
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 12
@@ -762,9 +1056,6 @@ dockedHost.Position = UDim2.new(0, 10, 0, 76)
 dockedHost.BackgroundColor3 = T.BgHeader
 Hub.StyleCard(dockedHost, 8, T.Border, "BgHeader")
 
--- ============================================================================
--- MASTER DEV HUB v2.0 | PART 2B: TAB_SWITCHER_AND_CONSOLE
--- ============================================================================
 Hub.Tabs = {}
 Hub.TabButtons = {}
 Hub.ActiveTabName = "ROUND"
@@ -1029,7 +1320,7 @@ btnPopConsole.MouseButton1Click:Connect(function()
 end)
 
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 3A: ROUND_UI_AND_TOGGLES
+-- ROUND TAB: ESP, SHIELD, AUTO-BUTTONS, RADAR, VENDING & SHOP STALLS
 -- ============================================================================
 local roundScroll = Hub.TabScrolls.ROUND
 Hub.Round = {
@@ -1039,6 +1330,7 @@ Hub.Round = {
 	AutoButtonsOn = false,
 	RadarVisible = true,
 	VendingEspOn = false,
+	ShopEspOn = false,
 }
 
 local rGrid = Instance.new("Frame", roundScroll)
@@ -1054,7 +1346,29 @@ local btnShield = Hub.MakeButton(rGrid, "[C] Repulsion Shield: OFF", T.BgCard, T
 local btnBtnESP = Hub.MakeButton(rGrid, "[V] Button ESP: OFF", T.BgCard, T.TextMain)
 local btnAutoBtn = Hub.MakeButton(rGrid, "[B] Safe Auto-Buttons: OFF", T.BgCard, T.TextMain)
 
-Hub.CreateNumberControl(roundScroll, "Shield / LoS Safe Radius (studs)", "SafeRadius", 5, 100)
+local moveModeRow = Instance.new("Frame", roundScroll)
+moveModeRow.Size = UDim2.new(1, 0, 0, 26)
+moveModeRow.BackgroundTransparency = 1
+
+local btnMoveMode = Hub.MakeButton(moveModeRow, "Move Mode: " .. (Hub.Config.MoveMode or "TELEPORT"), T.AccentSoft, T.TextMain)
+btnMoveMode.Size = UDim2.new(1, 0, 1, 0)
+btnMoveMode.TextSize = 10
+
+local moveModes = {"TELEPORT", "TWEEN", "WALK"}
+btnMoveMode.MouseButton1Click:Connect(function()
+	local idx = table.find(moveModes, Hub.Config.MoveMode) or 1
+	idx = (idx % #moveModes) + 1
+	Hub.Config.MoveMode = moveModes[idx]
+	btnMoveMode.Text = "Move Mode: " .. Hub.Config.MoveMode
+	Hub.Log("DETAILED", "MOVE", "Movement mode set to " .. Hub.Config.MoveMode)
+	Hub.SaveConfig()
+end)
+
+Hub.CreateNumberControl(roundScroll, "Button Safe Dist / LoS (studs)", "ButtonSafeDist", 5, 120)
+Hub.CreateNumberControl(roundScroll, "Item Safe Dist / LoS (studs)", "ItemSafeDist", 5, 120)
+Hub.CreateNumberControl(roundScroll, "Repulsor Shield Radius (studs)", "ShieldTriggerDist", 5, 120, function(v)
+	Hub.Config.SafeRadius = v
+end)
 
 local radarCard = Instance.new("Frame", roundScroll)
 radarCard.Size = UDim2.new(1, 0, 0, 128)
@@ -1125,9 +1439,6 @@ function Hub.Round.ToggleRadar()
 	Hub.Log("DEBUG", "ROUND", "Entity Radar visible: " .. tostring(Hub.Round.RadarVisible))
 end
 
--- ============================================================================
--- MASTER DEV HUB v2.0 | PART 3B: ROUND_LOGIC_RADAR_AND_VENDING_MACHINES
--- ============================================================================
 local function checkEntityLoS(ent, char, root)
 	if not (ent and char and root) then return false end
 	local eye = ent:IsA("Model") and (ent:FindFirstChild("Head") or ent.PrimaryPart or ent:FindFirstChild("HumanoidRootPart")) or ent
@@ -1176,12 +1487,8 @@ vendList.Size = UDim2.new(1, -12, 0, 0)
 vendList.Position = UDim2.new(0, 6, 0, 28)
 vendList.AutomaticSize = Enum.AutomaticSize.Y
 vendList.BackgroundTransparency = 1
-
-local vendListLayout = Instance.new("UIListLayout", vendList)
-vendListLayout.Padding = UDim.new(0, 4)
-
-local vendPadBottom = Instance.new("UIPadding", vendCard)
-vendPadBottom.PaddingBottom = UDim.new(0, 6)
+Instance.new("UIListLayout", vendList).Padding = UDim.new(0, 4)
+Instance.new("UIPadding", vendCard).PaddingBottom = UDim.new(0, 6)
 
 local vendingHighlights = {}
 
@@ -1241,14 +1548,12 @@ btnVendESP.MouseButton1Click:Connect(function()
 	btnVendESP.Text = Hub.Round.VendingEspOn and "HL: ON" or "HL: OFF"
 	btnVendESP.BackgroundColor3 = Hub.Round.VendingEspOn and T.Success or T.BgCard
 	btnVendESP.TextColor3 = Hub.Round.VendingEspOn and Color3.new(1, 1, 1) or T.TextSub
-	Hub.Log("DETAILED", "Vending", "Vending Machine Highlight: " .. (Hub.Round.VendingEspOn and "ON" or "OFF"))
 	if Hub.RefreshVendingUI then pcall(Hub.RefreshVendingUI) end
 end)
 
 local function parseVendingPrompt(prompt)
 	local rawObj = tostring(prompt.ObjectText or "")
 	local rawAct = tostring(prompt.ActionText or "")
-
 	local itemName = rawObj ~= "" and rawObj or rawAct
 	local costText = nil
 
@@ -1265,17 +1570,16 @@ local function parseVendingPrompt(prompt)
 			costText = "Cost ?"
 		end
 	end
-
 	return itemName, costText
 end
 
-local function getVendingFrontCFrame(prompt, machineModel, anchorPart)
+local function getFrontCFrameForAnchor(prompt, machineModel, anchorPart)
 	local baseCF = nil
 	if anchorPart and anchorPart:IsA("BasePart") then
 		baseCF = anchorPart.CFrame
 	elseif machineModel and machineModel:IsA("Model") then
 		baseCF = machineModel:GetPivot()
-	elseif prompt.Parent and prompt.Parent:IsA("BasePart") then
+	elseif prompt and prompt.Parent and prompt.Parent:IsA("BasePart") then
 		baseCF = prompt.Parent.CFrame
 	end
 	if not baseCF then return nil end
@@ -1327,15 +1631,9 @@ local function getVendingFrontCFrame(prompt, machineModel, anchorPart)
 	end
 
 	local cfPosLook, posClear = candidateCF(baseCF.LookVector)
-	if posClear then
-		return cfPosLook
-	end
-
+	if posClear then return cfPosLook end
 	local cfNegLook, negClear = candidateCF(-baseCF.LookVector)
-	if negClear then
-		return cfNegLook
-	end
-
+	if negClear then return cfNegLook end
 	return cfPosLook
 end
 
@@ -1345,12 +1643,7 @@ local function scanVendingMachines()
 	local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
 
 	local snackFolder = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("SnackMachines")
-	local searchRoots = {}
-	if snackFolder then
-		table.insert(searchRoots, snackFolder)
-	else
-		table.insert(searchRoots, Workspace)
-	end
+	local searchRoots = snackFolder and {snackFolder} or {Workspace}
 
 	for _, sRoot in safeIpairs(searchRoots) do
 		for _, desc in safeIpairs(sRoot:GetDescendants()) do
@@ -1367,7 +1660,7 @@ local function scanVendingMachines()
 						or (machineModel and (machineModel:FindFirstChild("Dispense") or machineModel.PrimaryPart or machineModel:FindFirstChildWhichIsA("BasePart")))
 						or nil
 
-					local frontCF = getVendingFrontCFrame(desc, machineModel, anchorPart)
+					local frontCF = getFrontCFrameForAnchor(desc, machineModel, anchorPart)
 					local colorLabel = machineModel and machineModel.Name or (anchorPart and anchorPart.Name or "Machine")
 					local itemName, costText = parseVendingPrompt(desc)
 					local dist = (root and frontCF) and math.floor((frontCF.Position - root.Position).Magnitude) or 9999
@@ -1388,38 +1681,19 @@ local function scanVendingMachines()
 	end
 
 	table.sort(found, function(a, b)
-		if a.itemName == b.itemName then
-			return a.dist < b.dist
-		end
+		if a.itemName == b.itemName then return a.dist < b.dist end
 		return a.itemName < b.itemName
 	end)
-
 	return found
 end
 
 local function refreshVendingUI()
-	for _, ch in safeIpairs(vendList:GetChildren()) do
-		if ch:IsA("Frame") then ch:Destroy() end
-	end
-
 	local machines = scanVendingMachines()
 	syncVendingHighlights(machines)
 	vendHdr.Text = string.format("VENDING MACHINES — Found: %d", #machines)
 
-	if #machines == 0 then
-		local emptyLbl = Instance.new("TextLabel", vendList)
-		emptyLbl.Size = UDim2.new(1, 0, 0, 20)
-		emptyLbl.BackgroundTransparency = 1
-		emptyLbl.Text = "No vending machines on current map."
-		emptyLbl.TextColor3 = T.TextMuted
-		emptyLbl.Font = Enum.Font.Code
-		emptyLbl.TextSize = 9
-		emptyLbl.TextXAlignment = Enum.TextXAlignment.Left
-		return
-	end
-
-	for _, m in safeIpairs(machines) do
-		local row = Instance.new("Frame", vendList)
+	Hub.RenderCompactList(vendList, machines, "No vending machines on current map.", 24, function(m)
+		local row = Instance.new("Frame")
 		row.Size = UDim2.new(1, 0, 0, 24)
 		row.BackgroundColor3 = T.BgCard
 		Hub.StyleCard(row, 5, T.Border, "BgCard")
@@ -1440,26 +1714,250 @@ local function refreshVendingUI()
 		tpBtn.Size = UDim2.new(0, 56, 0, 18)
 		tpBtn.Position = UDim2.new(1, -60, 0.5, -9)
 		tpBtn.TextSize = 8
-
 		tpBtn.MouseButton1Click:Connect(function()
 			local char = player.Character
-			if not Hub.IsCharacterAlive(char) then
-				Hub.Log("ERROR", "Vending", "Character is not alive.")
-				return
-			end
-			local latestCF = getVendingFrontCFrame(m.prompt, m.model, m.anchor) or m.frontCF
+			if not Hub.IsCharacterAlive(char) then return end
+			local latestCF = getFrontCFrameForAnchor(m.prompt, m.model, m.anchor) or m.frontCF
 			if latestCF then
-				Hub.SafeTeleport(char, latestCF)
-				Hub.Log("DETAILED", "Vending", string.format("Teleported in front of [%s] %s (%s)", m.colorLabel, m.itemName, m.costText))
-			else
-				Hub.Log("ERROR", "Vending", "Could not compute front position for " .. tostring(m.itemName))
+				Hub.MoveByMode(char, latestCF)
 			end
 		end)
-	end
+		return row
+	end)
 end
 
 Hub.RefreshVendingUI = refreshVendingUI
 btnRefreshVend.MouseButton1Click:Connect(refreshVendingUI)
+
+-- Shop Stalls (ScrapBuyPrompt) Scanner + ALL / SCRAP / TOKENS Filter
+local shopCard = Instance.new("Frame", roundScroll)
+shopCard.Size = UDim2.new(1, 0, 0, 0)
+shopCard.AutomaticSize = Enum.AutomaticSize.Y
+shopCard.BackgroundColor3 = T.BgInput
+Hub.StyleCard(shopCard, 7, T.Border, "BgInput")
+
+local shopHdrRow = Instance.new("Frame", shopCard)
+shopHdrRow.Size = UDim2.new(1, -12, 0, 22)
+shopHdrRow.Position = UDim2.new(0, 6, 0, 4)
+shopHdrRow.BackgroundTransparency = 1
+
+local shopHdr = Instance.new("TextLabel", shopHdrRow)
+shopHdr.Size = UDim2.new(1, -182, 1, 0)
+shopHdr.BackgroundTransparency = 1
+shopHdr.Text = "SHOP STALLS — Found: 0"
+shopHdr.TextColor3 = T.Accent
+shopHdr.Font = Enum.Font.GothamBold
+shopHdr.TextSize = 10
+shopHdr.TextXAlignment = Enum.TextXAlignment.Left
+trackLabel(shopHdr, "Accent")
+
+local btnShopFilter = Hub.MakeButton(shopHdrRow, "F: " .. (Hub.Config.ShopFilter or "ALL"), T.AccentSoft, T.TextMain)
+btnShopFilter.Size = UDim2.new(0, 64, 1, 0)
+btnShopFilter.Position = UDim2.new(1, -180, 0, 0)
+btnShopFilter.TextSize = 8
+
+local btnShopHL = Hub.MakeButton(shopHdrRow, "HL: OFF", T.BgCard, T.TextSub)
+btnShopHL.Size = UDim2.new(0, 52, 1, 0)
+btnShopHL.Position = UDim2.new(1, -112, 0, 0)
+btnShopHL.TextSize = 8
+
+local btnShopScan = Hub.MakeButton(shopHdrRow, "SCAN", T.BgCard, T.TextMain)
+btnShopScan.Size = UDim2.new(0, 56, 1, 0)
+btnShopScan.Position = UDim2.new(1, -56, 0, 0)
+btnShopScan.TextSize = 9
+
+local shopList = Instance.new("Frame", shopCard)
+shopList.Size = UDim2.new(1, -12, 0, 0)
+shopList.Position = UDim2.new(0, 6, 0, 28)
+shopList.AutomaticSize = Enum.AutomaticSize.Y
+shopList.BackgroundTransparency = 1
+Instance.new("UIListLayout", shopList).Padding = UDim.new(0, 4)
+Instance.new("UIPadding", shopCard).PaddingBottom = UDim.new(0, 6)
+
+local shopHighlights = {}
+local function clearShopHighlights()
+	for targetObj, hl in pairs(shopHighlights) do
+		if hl and hl.Parent then hl:Destroy() end
+		shopHighlights[targetObj] = nil
+	end
+end
+table.insert(Hub.CleanupCallbacks, clearShopHighlights)
+
+local function classifyShopCurrency(prompt)
+	local act = tostring(prompt.ActionText or "")
+	local obj = tostring(prompt.ObjectText or "")
+	local lower = string.lower(act .. " " .. obj)
+	if string.find(lower, "gift token") or string.find(lower, "tokens") then
+		return "TOKENS"
+	elseif string.find(lower, "scrap") then
+		return "SCRAP"
+	end
+	return "OTHER"
+end
+
+local function syncShopHighlights(stalls)
+	if not Hub.Round.ShopEspOn then
+		clearShopHighlights()
+		return
+	end
+	local active = {}
+	for _, st in safeIpairs(stalls) do
+		local adornee = st.model or st.anchor or (st.prompt and st.prompt.Parent)
+		if adornee and adornee.Parent then
+			active[adornee] = true
+			local hl = shopHighlights[adornee]
+			if not hl or not hl.Parent then
+				hl = Instance.new("Highlight")
+				hl.Name = "HubShopStallHL"
+				hl.Adornee = adornee
+				hl.Parent = adornee
+				shopHighlights[adornee] = hl
+			end
+			hl.FillColor = (st.currency == "TOKENS") and Color3.fromRGB(90, 210, 255) or Color3.fromRGB(255, 190, 70)
+			hl.OutlineColor = Color3.new(1, 1, 1)
+			hl.FillTransparency = 0.45
+		end
+	end
+	for adornee, hl in pairs(shopHighlights) do
+		if not active[adornee] or not adornee or not adornee.Parent then
+			if hl and hl.Parent then hl:Destroy() end
+			shopHighlights[adornee] = nil
+		end
+	end
+end
+
+local function scanShopStalls()
+	local found = {}
+	local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+	local filter = Hub.Config.ShopFilter or "ALL"
+
+	for prompt, _ in pairs(Hub.Cache.Prompts) do
+		if prompt and prompt.Parent and prompt.Name == "ScrapBuyPrompt" then
+			local currency = classifyShopCurrency(prompt)
+			if filter == "ALL" or filter == currency then
+				local model = prompt:FindFirstAncestorWhichIsA("Model")
+				if model == Workspace or model == Workspace:FindFirstChild("Map") then
+					model = nil
+				end
+				local anchor = (prompt.Parent and prompt.Parent:IsA("BasePart")) and prompt.Parent
+					or (model and (model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")))
+					or nil
+				local frontCF = getFrontCFrameForAnchor(prompt, model, anchor)
+				local itemName = (tostring(prompt.ObjectText or "") ~= "" and tostring(prompt.ObjectText))
+					or (model and model.Name)
+					or (anchor and anchor.Name)
+					or "Stall"
+				local costText = tostring(prompt.ActionText or "Cost ?")
+				local dist = (root and frontCF) and math.floor((frontCF.Position - root.Position).Magnitude) or 9999
+
+				table.insert(found, {
+					prompt = prompt,
+					model = model,
+					anchor = anchor,
+					currency = currency,
+					itemName = itemName,
+					costText = costText,
+					frontCF = frontCF,
+					dist = dist,
+				})
+			end
+		end
+	end
+
+	table.sort(found, function(a, b)
+		if a.dist == b.dist then return a.itemName < b.itemName end
+		return a.dist < b.dist
+	end)
+	return found
+end
+
+local function refreshShopUI()
+	local stalls = scanShopStalls()
+	syncShopHighlights(stalls)
+	shopHdr.Text = string.format("SHOP STALLS (%s) — Found: %d", Hub.Config.ShopFilter or "ALL", #stalls)
+
+	Hub.RenderCompactList(shopList, stalls, "No shop stalls detected.", 24, function(st)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 24)
+		row.BackgroundColor3 = T.BgCard
+		Hub.StyleCard(row, 5, T.Border, "BgCard")
+
+		local lbl = Instance.new("TextLabel", row)
+		lbl.Size = UDim2.new(1, -66, 1, 0)
+		lbl.Position = UDim2.new(0, 6, 0, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.Text = string.format("[%s] %s — %s (%dm)", st.currency, st.itemName, st.costText, st.dist)
+		lbl.TextColor3 = T.TextMain
+		lbl.Font = Enum.Font.Code
+		lbl.TextSize = 9
+		lbl.TextTruncate = Enum.TextTruncate.AtEnd
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		trackLabel(lbl, "TextMain")
+
+		local tpBtn = Hub.MakeButton(row, "TP FRONT", T.AccentSoft, T.TextMain)
+		tpBtn.Size = UDim2.new(0, 56, 0, 18)
+		tpBtn.Position = UDim2.new(1, -60, 0.5, -9)
+		tpBtn.TextSize = 8
+		tpBtn.MouseButton1Click:Connect(function()
+			local char = player.Character
+			if not Hub.IsCharacterAlive(char) then return end
+			local latestCF = getFrontCFrameForAnchor(st.prompt, st.model, st.anchor) or st.frontCF
+			if latestCF then
+				Hub.MoveByMode(char, latestCF)
+			end
+		end)
+		return row
+	end)
+end
+
+local shopFilters = {"ALL", "SCRAP", "TOKENS"}
+btnShopFilter.MouseButton1Click:Connect(function()
+	local idx = table.find(shopFilters, Hub.Config.ShopFilter) or 1
+	idx = (idx % #shopFilters) + 1
+	Hub.Config.ShopFilter = shopFilters[idx]
+	btnShopFilter.Text = "F: " .. Hub.Config.ShopFilter
+	Hub.SaveConfig()
+	refreshShopUI()
+end)
+
+btnShopHL.MouseButton1Click:Connect(function()
+	Hub.Round.ShopEspOn = not Hub.Round.ShopEspOn
+	btnShopHL.Text = Hub.Round.ShopEspOn and "HL: ON" or "HL: OFF"
+	btnShopHL.BackgroundColor3 = Hub.Round.ShopEspOn and T.Success or T.BgCard
+	btnShopHL.TextColor3 = Hub.Round.ShopEspOn and Color3.new(1, 1, 1) or T.TextSub
+	refreshShopUI()
+end)
+
+btnShopScan.MouseButton1Click:Connect(refreshShopUI)
+
+-- Guarded Button Cooldown Helpers
+local function getGuardedKey(inst)
+	if typeof(inst) == "Instance" then
+		return tostring(inst:GetDebugId())
+	end
+	return tostring(inst)
+end
+
+local function isButtonOnCooldown(prompt, part)
+	local now = os.clock()
+	for _, k in ipairs({getGuardedKey(prompt), getGuardedKey(part)}) do
+		local exp = Hub.Runtime.GuardedButtons[k]
+		if exp then
+			if now < exp then
+				return true
+			else
+				Hub.Runtime.GuardedButtons[k] = nil
+			end
+		end
+	end
+	return false
+end
+
+local function markButtonGuarded(prompt, part, sec)
+	local untilTime = os.clock() + (sec or Hub.Config.GuardedButtonCooldownSec or 8)
+	if prompt then Hub.Runtime.GuardedButtons[getGuardedKey(prompt)] = untilTime end
+	if part then Hub.Runtime.GuardedButtons[getGuardedKey(part)] = untilTime end
+end
 
 function Hub.Round.ToggleAutoButtons()
 	Hub.Round.AutoButtonsOn = not Hub.Round.AutoButtonsOn
@@ -1477,32 +1975,39 @@ function Hub.Round.ToggleAutoButtons()
 			local startCamCF = camera.CFrame
 			local visitedSafeCFs = {}
 			local allPressed = false
+			local btnRadius = Hub.Config.ButtonSafeDist or Hub.Config.SafeRadius or 20
 
 			local function getSafeRetreatCF()
-				if startCF and Hub.IsPositionSafe(startCF.Position, nil) then
-					return startCF
-				end
-				for i = #visitedSafeCFs, 1, -1 do
-					if Hub.IsPositionSafe(visitedSafeCFs[i].Position, nil) then
-						return visitedSafeCFs[i]
-					end
-				end
-				return startCF
+				return Hub.FindSafestReturnCFrame(startCF, visitedSafeCFs, btnRadius)
 			end
 
 			while Hub.Alive and Hub.Round.AutoButtonsOn do
 				char = player.Character
-				if not Hub.IsCharacterAlive(char) then
-					break
-				end
+				if not Hub.IsCharacterAlive(char) then break end
 				root = char.HumanoidRootPart
+
+				if Hub.Runtime.ActiveDebuffLock then
+					task.wait(0.25)
+					continue
+				end
+
+				-- Check threats near current spot and return spot while waiting/running
+				if not Hub.IsPositionSafe(root.Position, nil, btnRadius * 0.8) then
+					local evadeCF = getSafeRetreatCF()
+					if evadeCF and (root.Position - evadeCF.Position).Magnitude > 2.5 then
+						Hub.Log("DETAILED", "AutoButtons", "Threat near current spot—evading to safe fallback...")
+						Hub.MoveByMode(char, evadeCF)
+					end
+					task.wait(0.35)
+					continue
+				end
 
 				local buttonsFolder = Workspace:FindFirstChild("Buttons")
 				local allButtons = {}
 				for obj in pairs(Hub.Cache.Prompts) do
 					if obj and obj.Parent and obj.Enabled and (not buttonsFolder or obj:IsDescendantOf(buttonsFolder)) then
 						local p = obj.Parent
-						if p and p:IsA("BasePart") then
+						if p and p:IsA("BasePart") and not isButtonOnCooldown(obj, p) then
 							table.insert(allButtons, {
 								prompt = obj,
 								part = p,
@@ -1512,28 +2017,37 @@ function Hub.Round.ToggleAutoButtons()
 					end
 				end
 
-				if #allButtons == 0 then
+				local anyPromptExists = false
+				for obj in pairs(Hub.Cache.Prompts) do
+					if obj and obj.Parent and obj.Enabled and (not buttonsFolder or obj:IsDescendantOf(buttonsFolder)) then
+						anyPromptExists = true
+						break
+					end
+				end
+
+				if not anyPromptExists then
 					allPressed = true
 					break
 				end
 
-				table.sort(allButtons, function(a, b)
-					return a.dist < b.dist
-				end)
+				table.sort(allButtons, function(a, b) return a.dist < b.dist end)
 
 				local safeBtn = nil
 				for _, entry in safeIpairs(allButtons) do
-					if Hub.IsPositionSafe(entry.part.Position + Vector3.new(0, 3, 0), entry.part) then
+					if Hub.IsPositionSafe(entry.part.Position + Vector3.new(0, 3, 0), entry.part, btnRadius) then
 						safeBtn = entry
 						break
 					end
 				end
 
 				if not safeBtn then
-					Hub.Log("DETAILED", "AutoButtons", "Entity guarding button(s)—retreating to safe spot & waiting...")
-					Hub.SafeTeleport(char, getSafeRetreatCF())
+					Hub.Log("DETAILED", "AutoButtons", "Buttons guarded/unsafe—retreating to safe spot & checking return safety...")
+					local retreatCF = getSafeRetreatCF()
+					if retreatCF and (root.Position - retreatCF.Position).Magnitude > 2.5 then
+						Hub.MoveByMode(char, retreatCF)
+					end
 					Hub.RestoreCamera(nil)
-					task.wait(1.5)
+					task.wait(1.0)
 					continue
 				end
 
@@ -1542,26 +2056,26 @@ function Hub.Round.ToggleAutoButtons()
 				local targetCF = CFrame.new(standPos)
 
 				camera.CameraType = Enum.CameraType.Scriptable
-				Hub.SafeTeleport(char, targetCF)
+				Hub.MoveByMode(char, targetCF)
 				camera.CFrame = CFrame.lookAt(standPos + Vector3.new(0, 2, 0.05), safeBtn.part.Position)
 				table.insert(visitedSafeCFs, targetCF)
 				task.wait(0.18)
 
-				if not Hub.IsPositionSafe(standPos, safeBtn.part) then
-					Hub.Log("DETAILED", "AutoButtons", "Entity approached mid-teleport—aborting & retreating!")
-					Hub.SafeTeleport(char, getSafeRetreatCF())
+				if not Hub.IsPositionSafe(standPos, safeBtn.part, btnRadius) then
+					Hub.Log("DETAILED", "AutoButtons", "Entity approached mid-move—retreating!")
+					Hub.MoveByMode(char, getSafeRetreatCF())
 					Hub.RestoreCamera(nil)
-					task.wait(1.2)
+					task.wait(1.0)
 					continue
 				end
 
 				local triggered = Hub.TriggerPrompt(safeBtn.prompt, function()
-					if not Hub.Round.AutoButtonsOn or not Hub.IsCharacterAlive(char) then
+					if not Hub.Round.AutoButtonsOn or not Hub.IsCharacterAlive(char) or Hub.Runtime.ActiveDebuffLock then
 						return true
 					end
-					if not Hub.IsPositionSafe(standPos, safeBtn.part) then
+					if not Hub.IsPositionSafe(standPos, safeBtn.part, btnRadius) then
 						Hub.Log("DETAILED", "AutoButtons", "Entity entered LoS during hold—retreating!")
-						Hub.SafeTeleport(char, getSafeRetreatCF())
+						Hub.MoveByMode(char, getSafeRetreatCF())
 						Hub.RestoreCamera(nil)
 						return true
 					end
@@ -1569,26 +2083,33 @@ function Hub.Round.ToggleAutoButtons()
 				end)
 
 				if not triggered then
-					task.wait(0.5)
+					markButtonGuarded(safeBtn.prompt, safeBtn.part, Hub.Config.GuardedButtonCooldownSec)
+					Hub.Log("DEBUG", "AutoButtons", "Button guarded/interrupted; cooling down: " .. safeBtn.part.Name)
+					task.wait(0.4)
 					continue
 				end
-				task.wait(0.3)
+
+				-- If prompt remains enabled immediately after trigger, put on cooldown so it isn't spammed
+				task.wait(0.25)
+				if safeBtn.prompt and safeBtn.prompt.Parent and safeBtn.prompt.Enabled then
+					markButtonGuarded(safeBtn.prompt, safeBtn.part, Hub.Config.GuardedButtonCooldownSec)
+				end
 			end
 
 			if allPressed and Hub.Alive and Hub.Round.AutoButtonsOn then
 				char = player.Character
 				root = char and char:FindFirstChild("HumanoidRootPart")
-				if root and Hub.IsCharacterAlive(char) and not Hub.IsPositionSafe(startCF.Position, nil) then
-					Hub.Log("BASIC", "AutoButtons", "All buttons pressed! Threat near original spot—holding at safe spot until clear...")
+				if root and Hub.IsCharacterAlive(char) and not Hub.IsPositionSafe(startCF.Position, nil, btnRadius) then
+					Hub.Log("BASIC", "AutoButtons", "All buttons pressed! Threat near original spot—holding safely until clear...")
 					Hub.RestoreCamera(nil)
 					while Hub.Alive and Hub.Round.AutoButtonsOn and Hub.IsCharacterAlive(char) do
-						if Hub.IsPositionSafe(startCF.Position, nil) then
+						if Hub.IsPositionSafe(startCF.Position, nil, btnRadius) then
 							Hub.Log("BASIC", "AutoButtons", "Original spot is now clear! Returning...")
 							break
 						end
 						local holdCF = getSafeRetreatCF()
-						if holdCF and (root.Position - holdCF.Position).Magnitude > 6 then
-							Hub.SafeTeleport(char, holdCF)
+						if holdCF and (root.Position - holdCF.Position).Magnitude > 4 then
+							Hub.MoveByMode(char, holdCF)
 						end
 						task.wait(0.5)
 						char = player.Character
@@ -1605,7 +2126,7 @@ function Hub.Round.ToggleAutoButtons()
 			char = player.Character
 			root = char and char:FindFirstChild("HumanoidRootPart")
 			if root and root.Parent and Hub.IsCharacterAlive(char) then
-				Hub.SafeTeleport(char, getSafeRetreatCF())
+				Hub.MoveByMode(char, getSafeRetreatCF())
 			end
 			Hub.RestoreCamera(startCamCF)
 		end)
@@ -1617,35 +2138,81 @@ btnShield.MouseButton1Click:Connect(Hub.Round.ToggleShield)
 btnBtnESP.MouseButton1Click:Connect(Hub.Round.ToggleButtonESP)
 btnAutoBtn.MouseButton1Click:Connect(Hub.Round.ToggleAutoButtons)
 
+-- Wall-sliding repulsor shield helper
+local function applyWallSlidingRepulsion(char, root, entitiesFolder)
+	if Hub.Runtime.ActiveMoveCount > 0 or Hub.Runtime.ActiveDebuffLock then return end
+	local pushRadius = Hub.Config.ShieldTriggerDist or Hub.Config.SafeRadius or 20
+	local nearestRoot = nil
+	local nearestDist = math.huge
+
+	for _, ent in safeIpairs(entitiesFolder:GetChildren()) do
+		local entRoot = ent:IsA("Model") and (ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart) or ent
+		if entRoot and entRoot:IsA("BasePart") then
+			local d = (root.Position - entRoot.Position).Magnitude
+			if d > 0.05 and d <= pushRadius and d < nearestDist then
+				nearestDist = d
+				nearestRoot = entRoot
+			end
+		end
+	end
+
+	if not nearestRoot then return end
+
+	local baseDir = Vector3.new(root.Position.X - nearestRoot.Position.X, 0, root.Position.Z - nearestRoot.Position.Z)
+	if baseDir.Magnitude < 0.01 then
+		baseDir = Vector3.new(1, 0, 0)
+	else
+		baseDir = baseDir.Unit
+	end
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = {char, nearestRoot.Parent}
+
+	local angles = {0, 35, -35, 70, -70, 105, -105, 145, -145}
+	local bestDir = nil
+	local bestClearance = -1
+
+	for _, deg in ipairs(angles) do
+		local rad = math.rad(deg)
+		local c, s = math.cos(rad), math.sin(rad)
+		local cand = Vector3.new(baseDir.X * c - baseDir.Z * s, 0, baseDir.X * s + baseDir.Z * c).Unit
+		local hit = Workspace:Raycast(root.Position + Vector3.new(0, 1.5, 0), cand * 7.5, rayParams)
+		local clearDist = hit and hit.Distance or 7.5
+		if clearDist > bestClearance then
+			bestClearance = clearDist
+			bestDir = cand
+		end
+	end
+
+	if bestDir and bestClearance > 2.2 then
+		root.AssemblyLinearVelocity = (bestDir * 44) + Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+	else
+		-- Boxed-in fallback to safe tier
+		local safeCF = Hub.FindSafestReturnCFrame(root.CFrame, nil, pushRadius)
+		if safeCF then
+			char:PivotTo(safeCF)
+		end
+	end
+end
+
 local radarThrottle = 0
-local vendThrottle = 0
+local scanCardThrottle = 0
 Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	if not Hub.Alive then return end
 	local entitiesFolder = Workspace:FindFirstChild("Entities")
 	local char = player.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 
-	if Hub.Round.ShieldOn and entitiesFolder and root then
-		local pushRadius = Hub.Config.SafeRadius or 20
-		for _, ent in safeIpairs(entitiesFolder:GetChildren()) do
-			local entRoot = ent:IsA("Model") and (ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart) or ent
-			if entRoot and entRoot:IsA("BasePart") then
-				local diff = root.Position - entRoot.Position
-				local mag = diff.Magnitude
-				if mag > 0.1 and mag <= pushRadius then
-					local pushDir = Vector3.new(diff.X, 0, diff.Z)
-					if pushDir.Magnitude > 0.01 then
-						root.AssemblyLinearVelocity = (pushDir.Unit * 40) + Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
-					end
-				end
-			end
-		end
+	if Hub.Round.ShieldOn and entitiesFolder and root and char then
+		applyWallSlidingRepulsion(char, root, entitiesFolder)
 	end
 
-	vendThrottle += dt
-	if vendThrottle >= 3.0 then
-		vendThrottle = 0
+	scanCardThrottle += dt
+	if scanCardThrottle >= 3.0 then
+		scanCardThrottle = 0
 		pcall(refreshVendingUI)
+		pcall(refreshShopUI)
 	end
 
 	radarThrottle += dt
@@ -1755,17 +2322,17 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 end))
 
 pcall(refreshVendingUI)
+pcall(refreshShopUI)
 
 table.insert(Hub.CleanupCallbacks, function()
 	for _, d in safeIpairs(Workspace:GetDescendants()) do
-		if d.Name == "HubEntityHL" or d.Name == "HubEntityBB" or d.Name == "HubButtonHL" or d.Name == "HubVendingHL" then
+		if d.Name == "HubEntityHL" or d.Name == "HubEntityBB" or d.Name == "HubButtonHL" or d.Name == "HubVendingHL" or d.Name == "HubShopStallHL" then
 			d:Destroy()
 		end
 	end
 end)
-
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 4A: ITEMS_UI_AND_HIGHLIGHTS
+-- MASTER DEV HUB v2.0 (v10 FULL MERGE) | PART 3: ITEMS & LOBBY TABS
 -- ============================================================================
 local itemsScroll = Hub.TabScrolls.ITEMS
 Hub.Items = {
@@ -1825,6 +2392,40 @@ btnAllItemESP.Size = UDim2.new(0.38, -3, 1, 0)
 btnAllItemESP.Position = UDim2.new(0.62, 6, 0, 0)
 btnAllItemESP.TextSize = 10
 
+local lurePolicyRow = Instance.new("Frame", itemsScroll)
+lurePolicyRow.Size = UDim2.new(1, 0, 0, 26)
+lurePolicyRow.BackgroundTransparency = 1
+
+local btnLurePolicy = Hub.MakeButton(lurePolicyRow, "Lure Items: " .. (Hub.Config.LureItemPolicy or "SAFE COLLECT"), T.AccentSoft, T.TextMain)
+btnLurePolicy.Size = UDim2.new(0.54, -3, 1, 0)
+btnLurePolicy.TextSize = 9
+
+local btnDebuffLock = Hub.MakeButton(lurePolicyRow, "Debuff Lock: " .. (Hub.Config.DebuffMoveLock and "ON" or "OFF"), Hub.Config.DebuffMoveLock and T.Success or T.BgCard, T.TextMain)
+btnDebuffLock.Size = UDim2.new(0.46, -3, 1, 0)
+btnDebuffLock.Position = UDim2.new(0.54, 6, 0, 0)
+btnDebuffLock.TextSize = 9
+
+local lurePolicies = {"SKIP", "SAFE COLLECT", "NORMAL"}
+btnLurePolicy.MouseButton1Click:Connect(function()
+	local idx = table.find(lurePolicies, Hub.Config.LureItemPolicy) or 1
+	idx = (idx % #lurePolicies) + 1
+	Hub.Config.LureItemPolicy = lurePolicies[idx]
+	btnLurePolicy.Text = "Lure Items: " .. Hub.Config.LureItemPolicy
+	Hub.Log("DETAILED", "ITEMS", "Lure item policy set to " .. Hub.Config.LureItemPolicy)
+	Hub.SaveConfig()
+end)
+
+btnDebuffLock.MouseButton1Click:Connect(function()
+	Hub.Config.DebuffMoveLock = not Hub.Config.DebuffMoveLock
+	btnDebuffLock.Text = "Debuff Lock: " .. (Hub.Config.DebuffMoveLock and "ON" or "OFF")
+	btnDebuffLock.BackgroundColor3 = Hub.Config.DebuffMoveLock and T.Success or T.BgCard
+	if not Hub.Config.DebuffMoveLock and Hub.Runtime.ActiveDebuffLock then
+		Hub.SetDebuffLock(false)
+	end
+	Hub.Log("DETAILED", "DEBUFF", "Debuff Move-Lock: " .. (Hub.Config.DebuffMoveLock and "ON" or "OFF"))
+	Hub.SaveConfig()
+end)
+
 local catListFrame = Instance.new("Frame", itemsScroll)
 catListFrame.Size = UDim2.new(1, 0, 0, 0)
 catListFrame.AutomaticSize = Enum.AutomaticSize.Y
@@ -1857,7 +2458,13 @@ local function getMapItems()
 					local act = (prompt.ActionText or ""):lower()
 					if not string.find(act, "cost") and (act == "grab" or act == "collect" or act == "pick up" or act == "take") then
 						processedModels[model] = true
-						table.insert(found, {model = model, name = model.Name, prompt = prompt, part = part})
+						table.insert(found, {
+							model = model,
+							name = model.Name,
+							prompt = prompt,
+							part = part,
+							lureImbued = Hub.IsItemLureImbued(model),
+						})
 					end
 				end
 			end
@@ -1899,9 +2506,6 @@ table.insert(Hub.CleanupCallbacks, function()
 	table.clear(itemHighlights)
 end)
 
--- ============================================================================
--- MASTER DEV HUB v2.0 | PART 4B: ITEMS_GRAB_LOOP_AND_REFRESH
--- ============================================================================
 function Hub.Items.RefreshUI(statusText)
 	local items = getMapItems()
 	local counts = {}
@@ -1967,14 +2571,8 @@ function Hub.Items.RefreshUI(statusText)
 	end
 end
 
-local function getSafeReturnCF(startCF)
-	if startCF and Hub.IsPositionSafe(startCF.Position, nil) then return startCF end
-	for i = #visitedSafeCFrames, 1, -1 do
-		if Hub.IsPositionSafe(visitedSafeCFrames[i].Position, nil) then
-			return visitedSafeCFrames[i]
-		end
-	end
-	return startCF
+local function getSafeReturnCF(startCF, itemAnchors)
+	return Hub.FindSafestReturnCFrame(startCF, itemAnchors or visitedSafeCFrames, Hub.Config.ItemSafeDist or Hub.Config.SafeRadius or 20)
 end
 
 function Hub.Items.ToggleCollect()
@@ -1992,23 +2590,34 @@ function Hub.Items.ToggleCollect()
 			local startCF = root.CFrame
 			local startCamCF = camera.CFrame
 			table.clear(visitedSafeCFrames)
+			local itemRadius = Hub.Config.ItemSafeDist or Hub.Config.SafeRadius or 20
+			local policy = Hub.Config.LureItemPolicy or "SAFE COLLECT"
 
 			while Hub.Alive and Hub.Items.Collecting do
 				char = player.Character
 				root = char and char:FindFirstChild("HumanoidRootPart")
 				if not root then break end
 
+				if Hub.Runtime.ActiveDebuffLock then
+					Hub.Items.RefreshUI("Debuff Move-Lock active...")
+					task.wait(0.25)
+					continue
+				end
+
 				local rawItems = getMapItems()
 				local candidates = {}
 
 				for _, entry in safeIpairs(rawItems) do
-					if Hub.Items.FilterMode == "ALL" or Hub.Items.SelectedTypes[entry.name] then
+					local matchesFilter = (Hub.Items.FilterMode == "ALL") or Hub.Items.SelectedTypes[entry.name]
+					local isLure = entry.lureImbued or Hub.IsItemLureImbued(entry.model)
+					if matchesFilter and not (isLure and policy == "SKIP") then
 						local dist = (entry.part.Position - root.Position).Magnitude
 						table.insert(candidates, {
 							model = entry.model,
 							name = entry.name,
 							prompt = entry.prompt,
 							part = entry.part,
+							lureImbued = isLure,
 							dist = dist,
 						})
 					end
@@ -2023,46 +2632,73 @@ function Hub.Items.ToggleCollect()
 
 				local safeTarget = nil
 				for _, entry in safeIpairs(candidates) do
-					if Hub.IsPositionSafe(entry.part.Position + Vector3.new(0, 3, 0), entry.model) then
+					if Hub.IsPositionSafe(entry.part.Position + Vector3.new(0, 3, 0), entry.model, itemRadius) then
 						safeTarget = entry
 						break
 					end
 				end
 
 				if not safeTarget then
-					Hub.Items.RefreshUI("Entity near item! Waiting...")
-					Hub.Log("DETAILED", "ITEMS", "Entity within LoS radius—holding at safe spot...")
-					Hub.SafeTeleport(char, getSafeReturnCF(startCF))
+					Hub.Items.RefreshUI("Entity near item! Evading...")
+					Hub.Log("DETAILED", "ITEMS", "Entity within safe radius—moving to safest fallback...")
+					local safeCF = getSafeReturnCF(startCF, visitedSafeCFrames)
+					if safeCF and (root.Position - safeCF.Position).Magnitude > 2.5 then
+						Hub.MoveByMode(char, safeCF)
+					end
 					Hub.RestoreCamera(nil)
-					task.wait(1.5)
+					task.wait(1.0)
 					continue
 				end
 
 				Hub.Items.RefreshUI("Grabbing " .. safeTarget.name)
-				Hub.Log("DETAILED", "ITEMS", "Grabbing: " .. safeTarget.name)
+				Hub.Log("DETAILED", "ITEMS", "Grabbing: " .. safeTarget.name .. (safeTarget.lureImbued and (" [" .. policy .. "]") or ""))
 				camera.CameraType = Enum.CameraType.Scriptable
 
 				local pos = safeTarget.part.Position + Vector3.new(0, 3, 0)
 				local targetCF = CFrame.new(pos)
-				Hub.SafeTeleport(char, targetCF)
+				Hub.MoveByMode(char, targetCF)
 				camera.CFrame = CFrame.lookAt(pos + Vector3.new(0, 2, 0.05), safeTarget.part.Position)
 				table.insert(visitedSafeCFrames, targetCF)
 				task.wait(0.12)
 
-				if not Hub.IsCharacterAlive(char) then break end
+				local armedSafeHold = (safeTarget.lureImbued and policy == "SAFE COLLECT")
+				if armedSafeHold then
+					Hub.SetDebuffLock(true)
+				end
+
+				if not Hub.IsCharacterAlive(char) then
+					if armedSafeHold then Hub.SetDebuffLock(false) end
+					break
+				end
+
 				Hub.TriggerPrompt(safeTarget.prompt, function()
 					return not (Hub.Alive and Hub.Items.Collecting and Hub.IsCharacterAlive(char))
 				end)
+
+				if armedSafeHold then
+					local waitTimer = 0
+					while Hub.Alive and (Hub.HasActivePullDebuff() or waitTimer < 1.2) and waitTimer < 12 do
+						task.wait(0.25)
+						waitTimer += 0.25
+					end
+					Hub.SetDebuffLock(false)
+				end
 
 				collectedModels[safeTarget.model] = true
 				Hub.Items.RefreshUI()
 				task.wait(0.25)
 			end
 
+			if Hub.Runtime.ActiveDebuffLock then
+				Hub.SetDebuffLock(false)
+			end
 			Hub.Items.Collecting = false
 			btnStartGrab.Text = "[L] START SAFE GRAB"
 			btnStartGrab.BackgroundColor3 = T.Success
-			Hub.SafeTeleport(char, getSafeReturnCF(startCF))
+			char = player.Character
+			if char and Hub.IsCharacterAlive(char) then
+				Hub.MoveByMode(char, getSafeReturnCF(startCF, visitedSafeCFrames))
+			end
 			Hub.RestoreCamera(startCamCF)
 			Hub.Items.RefreshUI("Idle")
 		end)
@@ -2097,7 +2733,7 @@ Hub.SafeSpawn("ItemsRefreshLoop", function()
 end)
 
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 5: LOBBY_AND_PLAYERS_MODULES
+-- LOBBY TAB: AUTO-DIG (HYBRID CALIBRATION), CAT QUEST & ANTI-AFK [N]
 -- ============================================================================
 local lobbyScroll = Hub.TabScrolls.LOBBY
 Hub.Lobby = {
@@ -2134,13 +2770,58 @@ btnAutoCat.Size = UDim2.new(0.5, -3, 1, 0)
 btnAutoCat.Position = UDim2.new(0.5, 6, 0, 0)
 btnAutoCat.TextSize = 10
 
+local btnAntiAfk = Hub.MakeButton(lobbyScroll, "[N] Anti-AFK: " .. (Hub.Config.AntiAfkEnabled and "ON" or "OFF"), Hub.Config.AntiAfkEnabled and T.Success or T.BgCard, T.TextMain)
+btnAntiAfk.Size = UDim2.new(1, 0, 0, 26)
+btnAntiAfk.TextSize = 10
+
 local btnSyncBoth = Hub.MakeButton(lobbyScroll, "START BOTH (NON-CLASHING TURN-TAKING)", T.AccentSoft, T.TextMain)
 btnSyncBoth.Size = UDim2.new(1, 0, 0, 26)
 btnSyncBoth.TextSize = 10
 
 Hub.CreateNumberControl(lobbyScroll, "Dig Animation Delay (sec)", "DigDelay", 0.2, 5.0)
 
+local function syncAntiAfkUi()
+	btnAntiAfk.Text = "[N] Anti-AFK: " .. (Hub.Config.AntiAfkEnabled and "ON" or "OFF")
+	btnAntiAfk.BackgroundColor3 = Hub.Config.AntiAfkEnabled and T.Success or T.BgCard
+end
+
+function Hub.Lobby.ToggleAntiAfk()
+	Hub.Config.AntiAfkEnabled = not Hub.Config.AntiAfkEnabled
+	syncAntiAfkUi()
+	Hub.Log("BASIC", "AntiAFK", "Anti-AFK: " .. (Hub.Config.AntiAfkEnabled and "ON" or "OFF"))
+	Hub.SaveConfig()
+end
+btnAntiAfk.MouseButton1Click:Connect(Hub.Lobby.ToggleAntiAfk)
+
+local function sendAntiAfkPulse(reason)
+	if not Hub.Alive or not Hub.Config.AntiAfkEnabled then return end
+	pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end)
+	Hub.Log("DEBUG", "AntiAFK", "Keep-alive heartbeat sent (" .. tostring(reason or "heartbeat") .. ")")
+end
+
+Hub.AddConn(player.Idled:Connect(function()
+	sendAntiAfkPulse("Player.Idled")
+end))
+
+Hub.SafeSpawn("AntiAfkHeartbeat", function()
+	while Hub.Alive do
+		local interval = math.max(60, tonumber(Hub.Config.AntiAfkIntervalSec) or 540)
+		local elapsed = 0
+		while Hub.Alive and elapsed < interval do
+			task.wait(1)
+			elapsed += 1
+		end
+		if Hub.Alive and Hub.Config.AntiAfkEnabled then
+			sendAntiAfkPulse("9m timer")
+		end
+	end
+end)
+
 local columnHeights = {}
+local prunedCeiling = {}
 local isPitCalibrated = false
 local isRecentlyDigging = false
 local sessionLoot = {}
@@ -2237,6 +2918,71 @@ local function ensureShovelEquipped()
 	return false
 end
 
+local function probeDigCellWithEarlyDrop(digRemote, x, y, z)
+	local before = player:GetAttribute("Digs") or 0
+	digRemote:FireServer({X = x, Y = y, Z = z})
+	local elapsed = 0
+	while elapsed < 0.24 do
+		task.wait(0.04)
+		elapsed += 0.04
+		local cur = player:GetAttribute("Digs") or 0
+		if cur < before then
+			return true, cur
+		end
+	end
+	return false, player:GetAttribute("Digs") or 0
+end
+
+local function getNeighborSeedY(x, z, fallback)
+	local neighbors = {
+		{x + 1, z}, {x - 1, z}, {x, z + 1}, {x, z - 1},
+	}
+	for _, n in ipairs(neighbors) do
+		local h = columnHeights[n[1] .. "," .. n[2]]
+		if type(h) == "number" then
+			return h
+		end
+	end
+	return fallback
+end
+
+local function calibrateColumnBoundary(digRemote, x, z, maxCap)
+	local key = x .. "," .. z
+	local cap = math.min(maxCap or 16, prunedCeiling[key] or 16)
+	local seed = math.clamp(columnHeights[key] or getNeighborSeedY(x, z, cap), 1, cap)
+
+	local dugAtSeed, digsLeft = probeDigCellWithEarlyDrop(digRemote, x, seed, z)
+	if dugAtSeed then
+		prunedCeiling[key] = math.min(prunedCeiling[key] or cap, seed - 1)
+		columnHeights[key] = seed - 1
+		return seed - 1, true, digsLeft
+	end
+
+	-- Empty at seed: prune upper layers and binary-search downward for a filled layer
+	prunedCeiling[key] = math.min(prunedCeiling[key] or cap, seed - 1)
+	local lo, hi = 1, seed - 1
+	local foundTop = 0
+	while lo <= hi do
+		if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then
+			break
+		end
+		local mid = math.floor((lo + hi) / 2)
+		local dugMid, remMid = probeDigCellWithEarlyDrop(digRemote, x, mid, z)
+		if dugMid then
+			foundTop = mid - 1
+			prunedCeiling[key] = mid - 1
+			lo = mid + 1
+			digsLeft = remMid
+		else
+			prunedCeiling[key] = math.min(prunedCeiling[key] or mid - 1, mid - 1)
+			hi = mid - 1
+		end
+	end
+
+	columnHeights[key] = foundTop
+	return foundTop, false, digsLeft
+end
+
 local function runAutoDigLoop()
 	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 	local digRemote = remotes and remotes:FindFirstChild("DigSand")
@@ -2265,23 +3011,39 @@ local function runAutoDigLoop()
 
 		if ensureShovelEquipped() then
 			if not isPitCalibrated then
-				Hub.Log("DETAILED", "AutoDig", "Calibrating pit surface depth at (-4, -4)...")
-				for y = 16, 1, -1 do
+				Hub.Log("DETAILED", "AutoDig", "Calibrating pit surface with strided multi-column sampling...")
+				local sampleCoords = {{-4, -4}, {1, 0}, {5, 4}, {-4, 4}, {5, -4}}
+				local coarseSteps = {16, 13, 10, 7, 4, 1}
+				local calibratedAny = false
+
+				for _, coord in ipairs(sampleCoords) do
 					if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
-					local before = player:GetAttribute("Digs") or 0
-					digRemote:FireServer({X = -4, Y = y, Z = -4})
-					task.wait(0.24)
-					if (player:GetAttribute("Digs") or 0) < before then
-						local topLayer = math.min(16, y)
-						for x = -4, 5 do
-							for z = -4, 4 do columnHeights[x .. "," .. z] = topLayer end
+					local sx, sz = coord[1], coord[2]
+					local skey = sx .. "," .. sz
+					for _, y in ipairs(coarseSteps) do
+						if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
+						local dug, after = probeDigCellWithEarlyDrop(digRemote, sx, y, sz)
+						if dug then
+							calibratedAny = true
+							local topLayer = math.min(16, y)
+							for gx = -4, 5 do
+								for gz = -4, 4 do
+									local gkey = gx .. "," .. gz
+									if columnHeights[gkey] == nil then
+										columnHeights[gkey] = topLayer
+									end
+								end
+							end
+							columnHeights[skey] = y - 1
+							prunedCeiling[skey] = y - 1
+							Hub.Log("DETAILED", "AutoDig", string.format("Calibrated at (%d,%d) Y=%d | Digs: %d", sx, sz, y, after))
+							task.wait(Hub.Config.DigDelay)
+							break
+						else
+							prunedCeiling[skey] = math.min(prunedCeiling[skey] or (y - 1), y - 1)
 						end
-						columnHeights["-4,-4"] = y - 1
-						isPitCalibrated = true
-						Hub.Log("DETAILED", "AutoDig", "Calibrated surface layer at Y=" .. y)
-						task.wait(Hub.Config.DigDelay)
-						break
 					end
+					if calibratedAny then break end
 				end
 				isPitCalibrated = true
 			end
@@ -2302,21 +3064,31 @@ local function runAutoDigLoop()
 					for z = -4, 4 do
 						if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
 						local key = x .. "," .. z
-						local colTop = columnHeights[key] or maxStartY
+						local cap = prunedCeiling[key] or maxStartY
+						if y > cap then
+							continue
+						end
+						local colTop = columnHeights[key]
+						if colTop == nil then
+							colTop = getNeighborSeedY(x, z, cap)
+							columnHeights[key] = colTop
+						end
+						if colTop <= 0 then
+							continue
+						end
 						if y <= colTop then
-							local before = player:GetAttribute("Digs") or 0
-							digRemote:FireServer({X = x, Y = y, Z = z})
-							task.wait(0.24)
-							local after = player:GetAttribute("Digs") or 0
-							if after < before then
+							local dug, after = probeDigCellWithEarlyDrop(digRemote, x, y, z)
+							if dug then
 								dugAny = true
 								layerDug = true
 								columnHeights[key] = y - 1
+								prunedCeiling[key] = math.min(prunedCeiling[key] or (y - 1), y - 1)
 								Hub.Log("DETAILED", "AutoDig", string.format("Layer Y=%d | Dug (%d,%d,%d) | Digs left: %d", y, x, y, z, after))
 								task.wait(Hub.Config.DigDelay)
 							else
-								if y < colTop then
-									columnHeights[key] = y
+								prunedCeiling[key] = math.min(prunedCeiling[key] or (y - 1), y - 1)
+								if y <= columnHeights[key] then
+									columnHeights[key] = y - 1
 								end
 							end
 						end
@@ -2334,6 +3106,7 @@ local function runAutoDigLoop()
 			elseif not dugAny then
 				isPitCalibrated = false
 				table.clear(columnHeights)
+				table.clear(prunedCeiling)
 				Hub.Log("DEBUG", "AutoDig", "No blocks dug in pass; resetting calibration.")
 			end
 		end
@@ -2617,14 +3390,19 @@ btnSyncBoth.MouseButton1Click:Connect(function()
 	btnSyncBoth.Text = targetState and "STOP BOTH LOBBY AUTOMATIONS" or "START BOTH (NON-CLASHING TURN-TAKING)"
 	btnSyncBoth.BackgroundColor3 = targetState and T.Danger or T.AccentSoft
 end)
-
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 5.5: PLAYERS_SPECTATOR_AND_STATS_MODULE
+-- MASTER DEV HUB v2.0 (v10 FULL MERGE) | PART 4: PLAYERS, BOOST & GUIDE TABS
 -- ============================================================================
 local playersScroll = Hub.TabScrolls.PLAYERS
 Hub.Players = {
 	ViewMode = "AUTO",   -- "AUTO", "COMPACT", "EXPANDED"
 	StatMode = "CORE",   -- "CORE", "FULL"
+}
+Hub.Spectator = {
+	Active = false,
+	Filter = "ALL", -- "ALL" | "PLAYERS" | "ENTITIES"
+	Index = 1,
+	Target = nil,
 }
 
 local pHeaderCard = Instance.new("Frame", playersScroll)
@@ -2642,6 +3420,29 @@ pHeaderLbl.Font = Enum.Font.GothamBold
 pHeaderLbl.TextSize = 10
 pHeaderLbl.TextXAlignment = Enum.TextXAlignment.Left
 trackLabel(pHeaderLbl, "Accent")
+
+local pSpecRow = Instance.new("Frame", playersScroll)
+pSpecRow.Size = UDim2.new(1, 0, 0, 24)
+pSpecRow.BackgroundTransparency = 1
+
+local btnSpecToggle = Hub.MakeButton(pSpecRow, "SPEC: OFF", T.BgCard, T.TextMain)
+btnSpecToggle.Size = UDim2.new(0.24, -3, 1, 0)
+btnSpecToggle.TextSize = 9
+
+local btnSpecFilter = Hub.MakeButton(pSpecRow, "WHO: ALL", T.AccentSoft, T.TextMain)
+btnSpecFilter.Size = UDim2.new(0.32, -3, 1, 0)
+btnSpecFilter.Position = UDim2.new(0.24, 2, 0, 0)
+btnSpecFilter.TextSize = 9
+
+local btnSpecPrev = Hub.MakeButton(pSpecRow, "< PREV", T.BgCard, T.TextSub)
+btnSpecPrev.Size = UDim2.new(0.22, -3, 1, 0)
+btnSpecPrev.Position = UDim2.new(0.56, 4, 0, 0)
+btnSpecPrev.TextSize = 9
+
+local btnSpecNext = Hub.MakeButton(pSpecRow, "NEXT >", T.BgCard, T.TextSub)
+btnSpecNext.Size = UDim2.new(0.22, -3, 1, 0)
+btnSpecNext.Position = UDim2.new(0.78, 6, 0, 0)
+btnSpecNext.TextSize = 9
 
 local pCamRow = Instance.new("Frame", playersScroll)
 pCamRow.Size = UDim2.new(1, 0, 0, 24)
@@ -3001,7 +3802,56 @@ local function buildPlayerStatStrings(targetPlayer, char, hum, myRoot)
 	return table.concat({lineMoveVitals, lineBatMisc, effLine, lineFxBag, extraLine}, "\n"), #effects, anyEffMod
 end
 
+local function gatherSpectatePool()
+	local pool = {}
+	local filter = Hub.Spectator.Filter or "ALL"
+
+	if filter == "ALL" or filter == "PLAYERS" then
+		for _, p in safeIpairs(Players:GetPlayers()) do
+			if p and p.Parent and p ~= player and p.Character then
+				local anchor = p.Character:FindFirstChild("Head") or p.Character:FindFirstChild("HumanoidRootPart") or p.Character.PrimaryPart
+				if anchor and anchor:IsA("BasePart") then
+					table.insert(pool, {
+						kind = "PLAYER",
+						player = p,
+						char = p.Character,
+						anchor = anchor,
+						label = p.Name,
+					})
+				end
+			end
+		end
+	end
+
+	if filter == "ALL" or filter == "ENTITIES" then
+		local entFolder = Workspace:FindFirstChild("Entities")
+		if entFolder then
+			for _, ent in safeIpairs(entFolder:GetChildren()) do
+				local anchor = ent:IsA("Model") and (ent:FindFirstChild("Head") or ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart or ent:FindFirstChildWhichIsA("BasePart"))
+					or (ent:IsA("BasePart") and ent or nil)
+				if anchor and anchor:IsA("BasePart") then
+					table.insert(pool, {
+						kind = "ENTITY",
+						entity = ent,
+						char = ent,
+						anchor = anchor,
+						label = ent.Name,
+					})
+				end
+			end
+		end
+	end
+
+	return pool
+end
+
 local function getTargetAnchor(targetPlayer)
+	if Hub.Spectator.Active and Hub.Spectator.Target then
+		local t = Hub.Spectator.Target
+		if t.anchor and t.anchor.Parent then
+			return t.char, t.anchor
+		end
+	end
 	local char = targetPlayer and targetPlayer.Character
 	if not (char and char.Parent) then return nil, nil end
 	local anchor = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
@@ -3009,14 +3859,15 @@ local function getTargetAnchor(targetPlayer)
 end
 
 local function recenterSpectateCamera()
-	if not spectatorTarget then return end
+	if not spectatorTarget and not (Hub.Spectator.Active and Hub.Spectator.Target) then return end
 	local _, anchor = getTargetAnchor(spectatorTarget)
 	if not anchor then return end
 
-	if specCamMode == "FREECAM" then
+	local isEntity = (Hub.Spectator.Active and Hub.Spectator.Target and Hub.Spectator.Target.kind == "ENTITY")
+	if specCamMode == "FREECAM" or isEntity then
 		camera.CameraType = Enum.CameraType.Scriptable
 		camera.CameraSubject = nil
-		specCamPos = anchor.Position + Vector3.new(0, 5, 8)
+		specCamPos = anchor.Position + Vector3.new(0, 5, 9)
 		specYaw = 0
 		specPitch = -0.25
 		local rotCF = CFrame.Angles(0, specYaw, 0) * CFrame.Angles(specPitch, 0, 0)
@@ -3027,6 +3878,76 @@ local function recenterSpectateCamera()
 		camera.CameraSubject = anchor
 	end
 end
+
+local function applySpectatorIndex(step)
+	local pool = gatherSpectatePool()
+	if #pool == 0 then
+		Hub.Log("DETAILED", "SPECTATE", "No targets found for filter: " .. tostring(Hub.Spectator.Filter))
+		return
+	end
+	if step then
+		Hub.Spectator.Index = ((Hub.Spectator.Index - 1 + step) % #pool) + 1
+	else
+		Hub.Spectator.Index = math.clamp(Hub.Spectator.Index, 1, #pool)
+	end
+	local chosen = pool[Hub.Spectator.Index]
+	Hub.Spectator.Active = true
+	Hub.Spectator.Target = chosen
+	spectatorTarget = (chosen.kind == "PLAYER") and chosen.player or nil
+	lastSpectatedChar = nil
+	specCamPos = nil
+	btnSpecToggle.Text = "SPEC: ON"
+	btnSpecToggle.BackgroundColor3 = T.Success
+	recenterSpectateCamera()
+	Hub.Log("DETAILED", "SPECTATE", string.format("Spectating [%s] %s (%d/%d)", chosen.kind, chosen.label, Hub.Spectator.Index, #pool))
+end
+
+local function stopSpectatorMode()
+	Hub.Spectator.Active = false
+	Hub.Spectator.Target = nil
+	spectatorTarget = nil
+	lastSpectatedChar = nil
+	specCamPos = nil
+	isRightDragging = false
+	btnSpecToggle.Text = "SPEC: OFF"
+	btnSpecToggle.BackgroundColor3 = T.BgCard
+	for _, otherRow in pairs(playerRows) do
+		if otherRow and otherRow.specBtn then
+			otherRow.specBtn.Text = "SPECTATE"
+			otherRow.specBtn.BackgroundColor3 = T.BgHeader
+		end
+	end
+	Hub.RestoreCamera(nil)
+end
+
+btnSpecToggle.MouseButton1Click:Connect(function()
+	if Hub.Spectator.Active then
+		stopSpectatorMode()
+		Hub.Log("BASIC", "SPECTATE", "Spectator mode OFF.")
+	else
+		applySpectatorIndex(nil)
+	end
+end)
+
+local specFilters = {"ALL", "PLAYERS", "ENTITIES"}
+btnSpecFilter.MouseButton1Click:Connect(function()
+	local idx = table.find(specFilters, Hub.Spectator.Filter) or 1
+	idx = (idx % #specFilters) + 1
+	Hub.Spectator.Filter = specFilters[idx]
+	Hub.Spectator.Index = 1
+	btnSpecFilter.Text = "WHO: " .. Hub.Spectator.Filter
+	if Hub.Spectator.Active then
+		applySpectatorIndex(nil)
+	end
+end)
+
+btnSpecPrev.MouseButton1Click:Connect(function()
+	applySpectatorIndex(-1)
+end)
+
+btnSpecNext.MouseButton1Click:Connect(function()
+	applySpectatorIndex(1)
+end)
 
 btnCamMode.MouseButton1Click:Connect(function()
 	if specCamMode == "ORBIT" then
@@ -3043,12 +3964,12 @@ btnCamMode.MouseButton1Click:Connect(function()
 end)
 
 btnRecenter.MouseButton1Click:Connect(function()
-	if not spectatorTarget then
-		Hub.Log("DETAILED", "PLAYERS", "Select a player to spectate first.")
+	if not spectatorTarget and not (Hub.Spectator.Active and Hub.Spectator.Target) then
+		Hub.Log("DETAILED", "PLAYERS", "Select a player or entity to spectate first.")
 		return
 	end
 	recenterSpectateCamera()
-	Hub.Log("DEBUG", "PLAYERS", "Recentered camera on " .. spectatorTarget.Name)
+	Hub.Log("DEBUG", "PLAYERS", "Recentered camera.")
 end)
 
 local viewModes = {"AUTO", "COMPACT", "EXPANDED"}
@@ -3073,9 +3994,11 @@ local function refreshPlayerList()
 	local expanded = (Hub.Players.ViewMode == "EXPANDED") or (Hub.Players.ViewMode == "AUTO" and roundNow)
 	local isFull = (Hub.Players.StatMode == "FULL")
 
-	pHeaderLbl.Text = string.format("PLAYERS & STATS (%s | %s)",
+	local specTag = Hub.Spectator.Active and Hub.Spectator.Target and (" | SPEC: " .. Hub.Spectator.Target.label) or ""
+	pHeaderLbl.Text = string.format("PLAYERS & STATS (%s | %s)%s",
 		roundNow and "IN-ROUND" or "LOBBY",
-		Hub.Players.StatMode)
+		Hub.Players.StatMode,
+		specTag)
 
 	local myChar = player.Character
 	local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
@@ -3089,11 +4012,7 @@ local function refreshPlayerList()
 	for p, row in pairs(playerRows) do
 		if not p or not p.Parent then
 			if spectatorTarget == p then
-				spectatorTarget = nil
-				lastSpectatedChar = nil
-				specCamPos = nil
-				isRightDragging = false
-				Hub.RestoreCamera(nil)
+				stopSpectatorMode()
 			end
 			if row and row.holder then
 				row.holder:Destroy()
@@ -3158,30 +4077,38 @@ local function refreshPlayerList()
 				playerRows[p] = row
 
 				specBtn.MouseButton1Click:Connect(function()
-					if spectatorTarget == p then
-						spectatorTarget = nil
-						lastSpectatedChar = nil
-						specCamPos = nil
-						isRightDragging = false
-						specBtn.Text = "SPECTATE"
-						specBtn.BackgroundColor3 = T.BgHeader
-						Hub.RestoreCamera(nil)
+					if spectatorTarget == p and Hub.Spectator.Active then
+						stopSpectatorMode()
 						Hub.Log("BASIC", "PLAYERS", "Stopped spectating " .. p.Name)
 					else
-						spectatorTarget = p
-						lastSpectatedChar = nil
-						specCamPos = nil
-						isRightDragging = false
-						for _, otherRow in pairs(playerRows) do
-							if otherRow and otherRow.specBtn then
-								otherRow.specBtn.Text = "SPECTATE"
-								otherRow.specBtn.BackgroundColor3 = T.BgHeader
+						local char = p.Character
+						local anchor = char and (char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+						if anchor and anchor:IsA("BasePart") then
+							Hub.Spectator.Active = true
+							Hub.Spectator.Target = {
+								kind = "PLAYER",
+								player = p,
+								char = char,
+								anchor = anchor,
+								label = p.Name,
+							}
+							spectatorTarget = p
+							lastSpectatedChar = nil
+							specCamPos = nil
+							isRightDragging = false
+							btnSpecToggle.Text = "SPEC: ON"
+							btnSpecToggle.BackgroundColor3 = T.Success
+							for _, otherRow in pairs(playerRows) do
+								if otherRow and otherRow.specBtn then
+									otherRow.specBtn.Text = "SPECTATE"
+									otherRow.specBtn.BackgroundColor3 = T.BgHeader
+								end
 							end
+							specBtn.Text = "UNSPECTATE"
+							specBtn.BackgroundColor3 = T.Danger
+							recenterSpectateCamera()
+							Hub.Log("BASIC", "PLAYERS", "Now spectating " .. p.Name .. " [" .. specCamMode .. "]")
 						end
-						specBtn.Text = "UNSPECTATE"
-						specBtn.BackgroundColor3 = T.Danger
-						recenterSpectateCamera()
-						Hub.Log("BASIC", "PLAYERS", "Now spectating " .. p.Name .. " [" .. specCamMode .. "]")
 					end
 				end)
 			end
@@ -3217,7 +4144,7 @@ Hub.SafeSpawn("PlayerListLoop", function()
 end)
 
 Hub.AddConn(UserInputService.InputBegan:Connect(function(input)
-	if not Hub.Alive or not spectatorTarget or specCamMode ~= "FREECAM" then return end
+	if not Hub.Alive or not (spectatorTarget or (Hub.Spectator.Active and Hub.Spectator.Target)) or specCamMode ~= "FREECAM" then return end
 	if input.UserInputType == Enum.UserInputType.MouseButton2 then
 		isRightDragging = true
 	end
@@ -3230,7 +4157,7 @@ Hub.AddConn(UserInputService.InputEnded:Connect(function(input)
 end))
 
 Hub.AddConn(UserInputService.InputChanged:Connect(function(input)
-	if not Hub.Alive or not spectatorTarget or specCamMode ~= "FREECAM" or not isRightDragging then return end
+	if not Hub.Alive or not (spectatorTarget or (Hub.Spectator.Active and Hub.Spectator.Target)) or specCamMode ~= "FREECAM" or not isRightDragging then return end
 	if input.UserInputType == Enum.UserInputType.MouseMovement then
 		specYaw -= input.Delta.X * 0.004
 		specPitch = math.clamp(specPitch - input.Delta.Y * 0.004, -1.4, 1.4)
@@ -3238,23 +4165,27 @@ Hub.AddConn(UserInputService.InputChanged:Connect(function(input)
 end))
 
 table.insert(Hub.CleanupCallbacks, function()
-	spectatorTarget = nil
-	lastSpectatedChar = nil
-	specCamPos = nil
-	isRightDragging = false
+	stopSpectatorMode()
 end)
 
 Hub.AddConn(RunService.RenderStepped:Connect(function(dt)
-	if not spectatorTarget then
+	local activeSpec = spectatorTarget or (Hub.Spectator.Active and Hub.Spectator.Target)
+	if not activeSpec then
 		lastSpectatedChar = nil
 		specCamPos = nil
 		return
 	end
 
 	local char, anchor = getTargetAnchor(spectatorTarget)
-	if not anchor then return end
+	if not anchor or not anchor.Parent then
+		if Hub.Spectator.Active and Hub.Spectator.Target and Hub.Spectator.Target.kind == "ENTITY" then
+			applySpectatorIndex(1)
+		end
+		return
+	end
 
-	if specCamMode == "ORBIT" then
+	local isEntity = (Hub.Spectator.Active and Hub.Spectator.Target and Hub.Spectator.Target.kind == "ENTITY")
+	if specCamMode == "ORBIT" and not isEntity then
 		specCamPos = nil
 		if char ~= lastSpectatedChar or camera.CameraSubject ~= anchor or camera.CameraType ~= Enum.CameraType.Custom then
 			lastSpectatedChar = char
@@ -3270,7 +4201,7 @@ Hub.AddConn(RunService.RenderStepped:Connect(function(dt)
 			camera.CameraSubject = nil
 		end
 		if not specCamPos then
-			specCamPos = anchor.Position + Vector3.new(0, 5, 8)
+			specCamPos = anchor.Position + Vector3.new(0, 5, 9)
 			specYaw = 0
 			specPitch = -0.25
 		end
@@ -3296,7 +4227,7 @@ Hub.AddConn(RunService.RenderStepped:Connect(function(dt)
 end))
 
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 6: MODULE_BOOSTERS_AND_FX
+-- BOOST TAB: BOOSTERS, FX & AUTOMATIC TRANCE/ASHEN/LURE MOVEMENT LOCK
 -- ============================================================================
 local boostScroll = Hub.TabScrolls.BOOST
 Hub.Boost = {
@@ -3441,7 +4372,21 @@ local fxTick = 0
 Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	if not Hub.Alive then return end
 
-	if Hub.Boost.SpeedOn then
+	-- Automatic Trance / Ashen / Lure movement lock while debuff is active
+	if Hub.Config.DebuffMoveLock then
+		local pullActive = Hub.HasActivePullDebuff()
+		if pullActive and not Hub.Runtime.ActiveDebuffLock then
+			Hub.SetDebuffLock(true)
+			Hub.Log("DETAILED", "DEBUFF", "Pull debuff (Trance/Ashen/Lure) detected—locked movement.")
+		elseif not pullActive and Hub.Runtime.ActiveDebuffLock and not (Hub.Items and Hub.Items.Collecting) then
+			Hub.SetDebuffLock(false)
+			Hub.Log("DETAILED", "DEBUFF", "Pull debuff cleared—restored movement.")
+		end
+	elseif Hub.Runtime.ActiveDebuffLock and not (Hub.Items and Hub.Items.Collecting) then
+		Hub.SetDebuffLock(false)
+	end
+
+	if Hub.Boost.SpeedOn and not Hub.Runtime.ActiveDebuffLock then
 		local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
 		if hum then hum.WalkSpeed = Hub.Config.WalkSpeed end
 	end
@@ -3497,7 +4442,7 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 end))
 
 -- ============================================================================
--- MASTER DEV HUB v2.0 | PART 7: MODULE_GUIDE_THEME_AND_KEYBINDS
+-- GUIDE TAB: THEMES & CUSTOMIZABLE KEYBINDS
 -- ============================================================================
 local guideScroll = Hub.TabScrolls.GUIDE
 
@@ -3612,6 +4557,7 @@ local bindOrder = {
 	{"ItemGrab", "Safe Item Grab"},
 	{"AutoDig", "Memory Auto-Dig"},
 	{"CatQuest", "Cat Quest Cycle"},
+	{"AntiAfk", "Toggle Anti-AFK"},
 	{"SpeedBoost", "Speed Boost"},
 	{"Vitals", "Vitals (Stam/Bat/Fear)"},
 	{"Vision", "Clear Vision"},
@@ -3688,6 +4634,8 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		Hub.Lobby.ToggleAutoDig()
 	elseif kc == Hub.Keybinds.CatQuest then
 		Hub.Lobby.ToggleAutoCat()
+	elseif kc == Hub.Keybinds.AntiAfk then
+		Hub.Lobby.ToggleAntiAfk()
 	elseif kc == Hub.Keybinds.SpeedBoost then
 		Hub.Boost.ToggleSpeed()
 	elseif kc == Hub.Keybinds.Vitals then
@@ -3699,4 +4647,4 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	end
 end))
 
-Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 (v7) initialized successfully.")
+Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 (v10 Full Merge) initialized successfully.")
