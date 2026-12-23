@@ -1,5 +1,5 @@
 -- ============================================================================
--- MASTER DEV HUB v2.0 (v10 FULL MERGE) | PART 1: CORE_ENGINE_AND_SAFETY
+-- MASTER DEV HUB v2.0 (v10.1 FIXED BUILD) | PART 1: CORE_ENGINE_AND_SAFETY
 -- ============================================================================
 if _G.MasterHubShutdown then
 	pcall(_G.MasterHubShutdown)
@@ -93,6 +93,13 @@ local Hub = {
 		ItemSafeDist = 22,
 		ShieldTriggerDist = 20,
 		DigDelay = 0.85,
+		MoveMode = "TELEPORT", -- "TELEPORT" | "TWEEN" | "WALK"
+		ShopFilter = "ALL", -- "ALL" | "SCRAP" | "TOKENS"
+		LureItemPolicy = "SAFE COLLECT", -- "SKIP" | "SAFE COLLECT" | "NORMAL"
+		DebuffMoveLock = true,
+		AntiAfkEnabled = false,
+		AntiAfkIntervalSec = 540, -- 9 minutes
+		GuardedButtonCooldownSec = 8,
 	},
 	Config = {
 		WalkSpeed = 36,
@@ -115,8 +122,10 @@ local Hub = {
 	Runtime = {
 		ActiveMoveCount = 0,
 		ActiveDebuffLock = false,
+		LockReasons = { Debuff = false, SafeHold = false },
 		SavedMovement = nil,
 		GuardedButtons = {},
+		ShieldFallbackBusy = false,
 	},
 
 	-- Default Customizable Keybinds (plus [N] Anti-AFK)
@@ -241,19 +250,27 @@ end
 
 function Hub.SafeTeleport(char, targetCF)
 	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not (char and root) or Hub.Runtime.ActiveDebuffLock then return end
+	if not (char and root) or Hub.Runtime.ActiveDebuffLock then return false end
 	Hub.Runtime.ActiveMoveCount += 1
-	Hub.UnfreezeCharacter(char)
-	char:PivotTo(targetCF)
-	task.wait(0.12)
-	Hub.UnfreezeCharacter(char)
-	char:PivotTo(targetCF)
+	local ok, err = pcall(function()
+		Hub.UnfreezeCharacter(char)
+		char:PivotTo(targetCF)
+		task.wait(0.12)
+		if char == player.Character and root.Parent and Hub.Alive and not Hub.Runtime.ActiveDebuffLock then
+			Hub.UnfreezeCharacter(char)
+			char:PivotTo(targetCF)
+		end
+	end)
 	Hub.Runtime.ActiveMoveCount = math.max(0, Hub.Runtime.ActiveMoveCount - 1)
+	if not ok and Hub.Alive then
+		Hub.Log("ERROR", "MOVE", "SafeTeleport failed: " .. tostring(err))
+	end
+	return ok and not Hub.Runtime.ActiveDebuffLock
 end
 
 function Hub.SmoothTeleport(char, targetCF, duration)
 	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not (char and root) or Hub.Runtime.ActiveDebuffLock then return end
+	if not (char and root) or Hub.Runtime.ActiveDebuffLock then return false end
 
 	duration = duration or 0.35
 	Hub.Runtime.ActiveMoveCount += 1
@@ -263,35 +280,62 @@ function Hub.SmoothTeleport(char, targetCF, duration)
 	local cfVal = Instance.new("CFrameValue")
 	cfVal.Value = char:GetPivot()
 
+	local aborted = false
 	local conn = cfVal.Changed:Connect(function(newCF)
-		if char and char.Parent then
-			char:PivotTo(newCF)
+		if Hub.Runtime.ActiveDebuffLock or not Hub.Alive or char ~= player.Character or not root.Parent then
+			aborted = true
+			return
 		end
+		char:PivotTo(newCF)
 	end)
 
 	local tweenInfo = TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 	local tween = TweenService:Create(cfVal, tweenInfo, {Value = targetCF})
-
+	local completed = false
+	tween.Completed:Connect(function()
+		completed = true
+	end)
 	tween:Play()
-	tween.Completed:Wait()
+
+	local elapsed = 0
+	while not completed and not aborted and elapsed < (duration + 0.15) do
+		if Hub.Runtime.ActiveDebuffLock or not Hub.Alive or char ~= player.Character or not root.Parent then
+			aborted = true
+			break
+		end
+		task.wait(0.03)
+		elapsed += 0.03
+	end
+	if not completed and not aborted then
+		pcall(function() tween:Cancel() end)
+	end
 
 	conn:Disconnect()
 	cfVal:Destroy()
 
+	Hub.Runtime.ActiveMoveCount = math.max(0, Hub.Runtime.ActiveMoveCount - 1)
+
+	if aborted or Hub.Runtime.ActiveDebuffLock or char ~= player.Character or not root.Parent then
+		-- If a debuff interrupted the tween, leave the character anchored for the lock.
+		if root.Parent and char == player.Character and not Hub.Runtime.ActiveDebuffLock then
+			root.Anchored = false
+		end
+		return false
+	end
+
 	root.Anchored = false
 	Hub.UnfreezeCharacter(char)
 	char:PivotTo(targetCF)
-	Hub.Runtime.ActiveMoveCount = math.max(0, Hub.Runtime.ActiveMoveCount - 1)
+	return true
 end
 
 function Hub.MoveByMode(char, targetCF)
-	if not char or Hub.Runtime.ActiveDebuffLock then return false end
+	if not (char and targetCF) or Hub.Runtime.ActiveDebuffLock then return false end
 	local mode = Hub.Config.MoveMode or "TELEPORT"
 	if mode == "TWEEN" then
 		local root = char:FindFirstChild("HumanoidRootPart")
 		local dist = root and (root.Position - targetCF.Position).Magnitude or 10
-		Hub.SmoothTeleport(char, targetCF, math.clamp(dist / 45, 0.08, 0.85))
-		return true
+		return Hub.SmoothTeleport(char, targetCF, math.clamp(dist / 45, 0.08, 0.85))
 	elseif mode == "WALK" then
 		local hum = char:FindFirstChildOfClass("Humanoid")
 		local root = char:FindFirstChild("HumanoidRootPart")
@@ -300,18 +344,17 @@ function Hub.MoveByMode(char, targetCF)
 			hum:MoveTo(targetCF.Position)
 			local t = 0
 			while Hub.Alive and not Hub.Runtime.ActiveDebuffLock and t < 4.0 do
-				if (root.Position - targetCF.Position).Magnitude <= 3.5 then
+				if not root.Parent or (root.Position - targetCF.Position).Magnitude <= 3.5 then
 					break
 				end
 				task.wait(0.08)
 				t += 0.08
 			end
 			Hub.Runtime.ActiveMoveCount = math.max(0, Hub.Runtime.ActiveMoveCount - 1)
-			return true
+			return not Hub.Runtime.ActiveDebuffLock
 		end
 	end
-	Hub.SafeTeleport(char, targetCF)
-	return true
+	return Hub.SafeTeleport(char, targetCF)
 end
 
 -- Event-Driven Workspace Cache
@@ -356,44 +399,141 @@ function Hub.TriggerPrompt(prompt, abortCheckFn)
 	if not (prompt and prompt.Parent) then return false end
 
 	if prompt.HoldDuration <= 0 then
+		local fired = false
 		if typeof(fireproximityprompt) == "function" then
-			pcall(fireproximityprompt, prompt)
-		else
-			prompt:InputHoldBegin()
-			task.wait(0.05)
-			prompt:InputHoldEnd()
+			fired = pcall(fireproximityprompt, prompt)
+		end
+		if not fired then
+			local okHold = pcall(function()
+				prompt:InputHoldBegin()
+				task.wait(0.05)
+				prompt:InputHoldEnd()
+			end)
+			return okHold
 		end
 		return true
 	end
 
-	prompt:InputHoldBegin()
-	local held = 0
-	local targetDur = prompt.HoldDuration + 0.05
-	while held < targetDur and Hub.Alive do
-		if abortCheckFn and abortCheckFn() then
-			prompt:InputHoldEnd()
-			return false
+	local completed = false
+	local aborted = false
+	local okHold, errHold = pcall(function()
+		prompt:InputHoldBegin()
+		local held = 0
+		local targetDur = prompt.HoldDuration + 0.05
+		while held < targetDur and Hub.Alive do
+			if abortCheckFn and abortCheckFn() then
+				aborted = true
+				break
+			end
+			task.wait(0.05)
+			held += 0.05
 		end
-		task.wait(0.05)
-		held += 0.05
+		prompt:InputHoldEnd()
+		completed = not aborted
+	end)
+	if not okHold then
+		pcall(function() prompt:InputHoldEnd() end)
+		Hub.Log("ERROR", "PROMPT", "Prompt hold failed: " .. tostring(errHold))
 	end
-	prompt:InputHoldEnd()
-	return true
+	return completed
+end
+
+-- Unified hostile list: Workspace.Entities plus monster/statue folders and
+-- hostile Humanoid models placed directly in Workspace.
+-- Benign NPC filter for loose Workspace Humanoid models. Hostile folders
+-- (Entities/Monsters/Statues/Hostiles) remain trusted threat sources.
+local BENIGN_NPC_NAME_TOKENS = {
+	"cat", "dummy", "npc", "shop", "merchant", "vendor", "keeper",
+	"quest", "friendly", "trainer", "guide", "citizen", "villager",
+}
+local BENIGN_PROMPT_ACTIONS = {
+	talk = true, speak = true, dialog = true, dialogue = true,
+	shop = true, buy = true, sell = true, trade = true,
+	quest = true, drink = true, greet = true, interact = true,
+}
+
+local function isBenignDirectHumanoid(model)
+	if not model or not model.Parent then return true end
+	local cur = model
+	while cur and cur ~= Workspace do
+		local lowerName = string.lower(tostring(cur.Name or ""))
+		if lowerName == "npcs" or lowerName == "kittiespawns" then
+			return true
+		end
+		cur = cur.Parent
+	end
+	local modelName = string.lower(tostring(model.Name or ""))
+	for _, token in ipairs(BENIGN_NPC_NAME_TOKENS) do
+		if string.find(modelName, token, 1, true) then
+			return true
+		end
+	end
+	local h = model:GetAttribute("Hostile")
+	if h == false then return true end
+	if model:GetAttribute("Friendly") == true or model:GetAttribute("NPC") == true then
+		return true
+	end
+	for _, desc in safeIpairs(model:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") then
+			local act = string.lower(tostring(desc.ActionText or ""))
+			if BENIGN_PROMPT_ACTIONS[act] then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+function Hub.GetThreatEntries()
+	local entries = {}
+	local seen = {}
+	local function addThreat(obj)
+		if not obj or not obj.Parent or seen[obj] then return end
+		local anchor = nil
+		if obj:IsA("Model") then
+			anchor = obj:FindFirstChild("Head") or obj:FindFirstChild("HumanoidRootPart") or obj.PrimaryPart
+			if not anchor then anchor = obj:FindFirstChildWhichIsA("BasePart", true) end
+		elseif obj:IsA("BasePart") then
+			anchor = obj
+		end
+		if anchor and anchor:IsA("BasePart") then
+			seen[obj] = true
+			table.insert(entries, { model = obj, part = anchor })
+		end
+	end
+
+	for _, folderName in ipairs({"Entities", "Monsters", "Statues", "Hostiles"}) do
+		local folder = Workspace:FindFirstChild(folderName)
+		if folder then
+			for _, child in safeIpairs(folder:GetChildren()) do
+				addThreat(child)
+			end
+		end
+	end
+
+	for _, obj in safeIpairs(Workspace:GetChildren()) do
+		if obj:IsA("Model") and obj ~= player.Character and not Players:GetPlayerFromCharacter(obj)
+			and obj:FindFirstChildOfClass("Humanoid") and not isBenignDirectHumanoid(obj) then
+			addThreat(obj)
+		end
+	end
+
+	return entries
 end
 
 function Hub.IsPositionSafe(checkPos, ignoreObj, customRadius)
-	local entities = Workspace:FindFirstChild("Entities")
-	if not entities then return true end
 	local radius = customRadius or Hub.Config.SafeRadius or 20
 
-	for _, ent in safeIpairs(entities:GetChildren()) do
-		local eye = ent:IsA("Model") and (ent:FindFirstChild("Head") or ent.PrimaryPart or ent:FindFirstChild("HumanoidRootPart")) or ent
-		if eye and eye:IsA("BasePart") then
+	for _, threat in safeIpairs(Hub.GetThreatEntries()) do
+		local eye = threat.part
+		if eye and eye:IsA("BasePart") and eye.Parent then
 			local toPos = checkPos - eye.Position
 			if toPos.Magnitude <= radius then
+				local exclude = { player.Character, threat.model }
+				if ignoreObj then table.insert(exclude, ignoreObj) end
 				local params = RaycastParams.new()
 				params.FilterType = Enum.RaycastFilterType.Exclude
-				params.FilterDescendantsInstances = {ent, player.Character, ignoreObj}
+				params.FilterDescendantsInstances = exclude
 				local hit = Workspace:Raycast(eye.Position, toPos, params)
 				if not hit or not hit.Instance.CanCollide then
 					return false
@@ -453,7 +593,7 @@ function Hub.FindSafestReturnCFrame(startCF, anchors, customRadius)
 	-- Tier 3: Furthest walkable / elevated floor around start position
 	local bestFloor = nil
 	local bestThreatDist = -1
-	local entities = Workspace:FindFirstChild("Entities")
+	local threats = Hub.GetThreatEntries()
 	for _, r in ipairs({18, 32, 46}) do
 		for deg = 0, 315, 45 do
 			local rad = math.rad(deg)
@@ -461,12 +601,10 @@ function Hub.FindSafestReturnCFrame(startCF, anchors, customRadius)
 			local floorCF = findClearSurfaceNear(testOrigin, 8, 18, 40)
 			if floorCF and Hub.IsPositionSafe(floorCF.Position, nil, radius * 0.7) then
 				local minD = math.huge
-				if entities then
-					for _, ent in safeIpairs(entities:GetChildren()) do
-						local eRoot = ent:IsA("Model") and (ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart) or ent
-						if eRoot and eRoot:IsA("BasePart") then
-							minD = math.min(minD, (floorCF.Position - eRoot.Position).Magnitude)
-						end
+				for _, threat in safeIpairs(threats) do
+					local eRoot = threat.part
+					if eRoot and eRoot:IsA("BasePart") then
+						minD = math.min(minD, (floorCF.Position - eRoot.Position).Magnitude)
 					end
 				end
 				if minD > bestThreatDist then
@@ -493,15 +631,78 @@ local PULL_DEBUFF_NAMES = {
 	trance = true,
 	ashen = true,
 	lure = true,
+	lured = true,
+	luredface = true,
+	tranceface = true,
+	ashenface = true,
 }
+
+local function safeProp(obj, propName)
+	local ok, val = pcall(function() return obj[propName] end)
+	if ok then return val end
+	return nil
+end
 
 local function isGuiOrEffectActive(obj)
 	if not obj or not obj.Parent then return false end
-	if obj:IsA("GuiObject") then return obj.Visible end
-	if obj:IsA("LayerCollector") or obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Light") then
-		return obj.Enabled
+
+	if obj:IsA("GuiObject") then
+		local cur = obj
+		while cur and cur ~= playerGui do
+			if cur:IsA("GuiObject") and not cur.Visible then return false end
+			if cur:IsA("LayerCollector") and not cur.Enabled then return false end
+			cur = cur.Parent
+		end
+		if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+			if (safeProp(obj, "ImageTransparency") or 0) >= 0.985 then return false end
+		end
+		if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+			local txt = tostring(safeProp(obj, "Text") or "")
+			local txtTrans = safeProp(obj, "TextTransparency") or 0
+			if txtTrans >= 0.985 and txt == "" then return false end
+			if txt == "" and (safeProp(obj, "Image") or "") == "" then return false end
+		end
+		return true
+	end
+
+	if obj:IsA("LayerCollector") then
+		return obj.Enabled == true
+	end
+	if obj:IsA("ParticleEmitter") or obj:IsA("Beam") or obj:IsA("Trail") or obj:IsA("Light") then
+		return obj.Enabled == true
+	end
+	if obj:IsA("Decal") or obj:IsA("Texture") then
+		return (obj.Transparency or 0) < 0.985
+	end
+
+	local enabled = safeProp(obj, "Enabled")
+	if type(enabled) == "boolean" and not enabled then return false end
+	local transparency = safeProp(obj, "Transparency")
+	if type(transparency) == "number" and transparency >= 0.985 then return false end
+	return true
+end
+
+local function isTruthyDebuffAttr(v)
+	if v == nil or v == false then return false end
+	if type(v) == "number" then return v ~= 0 end
+	if type(v) == "string" then
+		local s = string.lower(v)
+		return s ~= "" and s ~= "false" and s ~= "0" and s ~= "none"
 	end
 	return true
+end
+
+local function isInsideExcludedGui(obj)
+	local cur = obj.Parent
+	while cur and cur ~= playerGui do
+		local n = string.lower(tostring(cur.Name or ""))
+		if n == "inventoryframe" or n == "dialogframe" or n == "pathholder"
+			or n == "shopframe" or n == "shopstallframe" or n == "masterdevhubv2" then
+			return true
+		end
+		cur = cur.Parent
+	end
+	return false
 end
 
 function Hub.HasActivePullDebuff()
@@ -519,15 +720,27 @@ function Hub.HasActivePullDebuff()
 	end
 
 	for k, v in pairs(char:GetAttributes()) do
-		if v and PULL_DEBUFF_NAMES[string.lower(tostring(k))] then return true end
+		if isTruthyDebuffAttr(v) and PULL_DEBUFF_NAMES[string.lower(tostring(k))] then return true end
 	end
 	for k, v in pairs(player:GetAttributes()) do
-		if v and PULL_DEBUFF_NAMES[string.lower(tostring(k))] then return true end
+		if isTruthyDebuffAttr(v) and PULL_DEBUFF_NAMES[string.lower(tostring(k))] then return true end
 	end
 
-	for _, container in ipairs({char, playerGui}) do
-		for _, desc in safeIpairs(container:GetDescendants()) do
-			if PULL_DEBUFF_NAMES[string.lower(desc.Name)] and isGuiOrEffectActive(desc) then
+	for _, desc in safeIpairs(char:GetDescendants()) do
+		if PULL_DEBUFF_NAMES[string.lower(tostring(desc.Name or ""))] and isGuiOrEffectActive(desc) then
+			return true
+		end
+		if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and isGuiOrEffectActive(desc) then
+			local t = string.lower(tostring(desc.Text or ""))
+			if t == "trance" or t == "ashen" or t == "lure" then
+				return true
+			end
+		end
+	end
+
+	for _, desc in safeIpairs(playerGui:GetDescendants()) do
+		if not isInsideExcludedGui(desc) then
+			if PULL_DEBUFF_NAMES[string.lower(tostring(desc.Name or ""))] and isGuiOrEffectActive(desc) then
 				return true
 			end
 			if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and isGuiOrEffectActive(desc) then
@@ -542,48 +755,94 @@ function Hub.HasActivePullDebuff()
 	return false
 end
 
-function Hub.SetDebuffLock(locked)
+local function applyDebuffLockConstraints()
+	local char = player.Character
+	if not char then return end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart")
+
+	if not Hub.Runtime.SavedMovement and hum then
+		Hub.Runtime.SavedMovement = {
+			Character = char,
+			WalkSpeed = hum.WalkSpeed,
+			JumpPower = hum.JumpPower,
+			UseJumpPower = hum.UseJumpPower,
+			AutoRotate = hum.AutoRotate,
+		}
+	elseif Hub.Runtime.SavedMovement then
+		Hub.Runtime.SavedMovement.Character = char
+	end
+
+	if hum then
+		hum.WalkSpeed = 0
+		hum.JumpPower = 0
+		hum.AutoRotate = false
+		pcall(function() hum:Move(Vector3.zero, false) end)
+	end
+	if root then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+		root.Anchored = true
+	end
+end
+
+local function releaseDebuffLockConstraints()
 	local char = player.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local saved = Hub.Runtime.SavedMovement
 
-	if locked then
-		if not Hub.Runtime.SavedMovement and hum then
-			Hub.Runtime.SavedMovement = {
-				WalkSpeed = hum.WalkSpeed,
-				JumpPower = hum.JumpPower,
-				UseJumpPower = hum.UseJumpPower,
-				AutoRotate = hum.AutoRotate,
-			}
-		end
-		if hum then
-			hum.WalkSpeed = 0
-			hum.JumpPower = 0
-			hum.AutoRotate = false
-			hum:Move(Vector3.zero, false)
-		end
-		if root then
-			root.AssemblyLinearVelocity = Vector3.zero
-			root.AssemblyAngularVelocity = Vector3.zero
-			root.Anchored = true
-		end
-		Hub.Runtime.ActiveDebuffLock = true
-	else
-		Hub.Runtime.ActiveDebuffLock = false
-		if root then
-			root.Anchored = false
-		end
-		if hum then
-			local saved = Hub.Runtime.SavedMovement
-			hum.AutoRotate = (saved and saved.AutoRotate ~= nil) and saved.AutoRotate or true
-			hum.WalkSpeed = (saved and saved.WalkSpeed) or (player:GetAttribute("WalkSpeed") or 16)
-			if saved and saved.UseJumpPower ~= nil then
-				hum.UseJumpPower = saved.UseJumpPower
-			end
-			hum.JumpPower = (saved and saved.JumpPower) or 50
-		end
-		Hub.Runtime.SavedMovement = nil
+	if root then
+		root.Anchored = false
+		root.AssemblyLinearVelocity = Vector3.zero
 	end
+	if hum then
+		hum.AutoRotate = (saved and saved.AutoRotate ~= nil) and saved.AutoRotate or true
+		hum.WalkSpeed = (saved and saved.WalkSpeed) or (player:GetAttribute("WalkSpeed") or 16)
+		if saved and saved.UseJumpPower ~= nil then
+			hum.UseJumpPower = saved.UseJumpPower
+		end
+		if saved and saved.JumpPower ~= nil then
+			hum.JumpPower = saved.JumpPower
+		elseif hum.JumpPower == 0 then
+			hum.JumpPower = 50
+		end
+	end
+	Hub.Runtime.SavedMovement = nil
+end
+
+function Hub.ApplyDebuffLock()
+	local reasons = Hub.Runtime.LockReasons
+	local shouldLock = (reasons and (reasons.Debuff or reasons.SafeHold)) and true or false
+
+	if shouldLock then
+		if not Hub.Runtime.ActiveDebuffLock then
+			Hub.Runtime.ActiveDebuffLock = true
+		end
+		-- Re-apply every reconciliation so a respawned/new character is also locked.
+		applyDebuffLockConstraints()
+	else
+		if Hub.Runtime.ActiveDebuffLock then
+			Hub.Runtime.ActiveDebuffLock = false
+			releaseDebuffLockConstraints()
+		else
+			Hub.Runtime.SavedMovement = nil
+		end
+	end
+end
+
+function Hub.SetDebuffLock(locked, reason)
+	if not Hub.Runtime.LockReasons then
+		Hub.Runtime.LockReasons = { Debuff = false, SafeHold = false }
+	end
+	if reason then
+		Hub.Runtime.LockReasons[reason] = locked and true or false
+	else
+		-- No source means a full clear (used by shutdown / explicit unlock-all).
+		Hub.Runtime.LockReasons.Debuff = false
+		Hub.Runtime.LockReasons.SafeHold = false
+	end
+	Hub.ApplyDebuffLock()
 end
 
 function Hub.IsItemLureImbued(item)
@@ -600,9 +859,25 @@ function Hub.IsItemLureImbued(item)
 	return false
 end
 -- ============================================================================
--- MASTER DEV HUB v2.0 (v10 FULL MERGE) | PART 2: CONFIG, UI SHELL & ROUND TAB
+-- MASTER DEV HUB v2.0 (v10.1 FIXED BUILD) | PART 2: CONFIG, UI SHELL & ROUND TAB
 -- ============================================================================
 local CONFIG_FILE = "MasterDevHubV2_Config.json"
+local CONFIG_ENUM_VALUES = {
+	MoveMode = { TELEPORT = true, TWEEN = true, WALK = true },
+	ShopFilter = { ALL = true, SCRAP = true, TOKENS = true },
+	LureItemPolicy = { SKIP = true, ["SAFE COLLECT"] = true, NORMAL = true },
+}
+local CONFIG_NUMBER_BOUNDS = {
+	WalkSpeed = { 16, 150 },
+	StaminaRegen = { 1, 100 },
+	SafeRadius = { 1, 200 },
+	ButtonSafeDist = { 5, 120 },
+	ItemSafeDist = { 5, 120 },
+	ShieldTriggerDist = { 5, 120 },
+	DigDelay = { 0.2, 5.0 },
+	AntiAfkIntervalSec = { 60, 3600 },
+	GuardedButtonCooldownSec = { 0.5, 60 },
+}
 
 function Hub.SaveConfig()
 	if typeof(writefile) ~= "function" then return end
@@ -610,19 +885,13 @@ function Hub.SaveConfig()
 		Config = Hub.Config,
 		Keybinds = {},
 		ThemePreset = Hub.ThemePreset,
-		Theme = {
-			BgMain = colorToTbl(Hub.Theme.BgMain),
-			BgHeader = colorToTbl(Hub.Theme.BgHeader),
-			BgCard = colorToTbl(Hub.Theme.BgCard),
-			BgInput = colorToTbl(Hub.Theme.BgInput),
-			BgConsole = colorToTbl(Hub.Theme.BgConsole),
-			Border = colorToTbl(Hub.Theme.Border),
-			Accent = colorToTbl(Hub.Theme.Accent),
-			AccentSoft = colorToTbl(Hub.Theme.AccentSoft),
-			TextMain = colorToTbl(Hub.Theme.TextMain),
-			TextSub = colorToTbl(Hub.Theme.TextSub),
-		},
+		Theme = {},
 	}
+	for k, c in pairs(Hub.Theme) do
+		if typeof(c) == "Color3" then
+			saveData.Theme[k] = colorToTbl(c)
+		end
+	end
 	for name, key in pairs(Hub.Keybinds) do
 		saveData.Keybinds[name] = key.Name
 	end
@@ -651,14 +920,26 @@ function Hub.LoadConfig()
 	if decodedSuccess and decoded then
 		if decoded.Config then
 			for k, v in pairs(decoded.Config) do
-				if Hub.Config[k] ~= nil then
-					Hub.Config[k] = v
+				local current = Hub.Config[k]
+				if current ~= nil and type(v) == type(current) then
+					if type(v) == "number" then
+						if v == v and v ~= math.huge and v ~= -math.huge then
+							local bounds = CONFIG_NUMBER_BOUNDS[k]
+							if bounds then v = math.clamp(v, bounds[1], bounds[2]) end
+							Hub.Config[k] = v
+						end
+					elseif type(v) == "string" then
+						local allowed = CONFIG_ENUM_VALUES[k]
+						if not allowed or allowed[v] then Hub.Config[k] = v end
+					else
+						Hub.Config[k] = v
+					end
 				end
 			end
 		end
 		if decoded.Keybinds then
 			for name, keyName in pairs(decoded.Keybinds) do
-				if Enum.KeyCode[keyName] then
+				if Hub.Keybinds[name] and Enum.KeyCode[keyName] then
 					Hub.Keybinds[name] = Enum.KeyCode[keyName]
 				end
 			end
@@ -686,7 +967,8 @@ function Hub.ResetAllStats()
 	for _, resetFn in safeIpairs(Hub.ResetCallbacks) do
 		pcall(resetFn)
 	end
-	Hub.Log("BASIC", "SYSTEM", "All stats & modifiers reset to game defaults.")
+	Hub.SaveConfig()
+	Hub.Log("BASIC", "SYSTEM", "All stats, v10 settings, modifiers & UI states reset to defaults.")
 end
 
 function Hub.Shutdown()
@@ -694,6 +976,7 @@ function Hub.Shutdown()
 	Hub.SaveConfig()
 	Hub.Alive = false
 	Hub.LobbyLock = nil
+	Hub.Runtime.ShieldFallbackBusy = false
 	Hub.SetDebuffLock(false)
 	if Hub.Lobby then
 		Hub.Lobby.AutoDigOn = false
@@ -775,6 +1058,11 @@ local function trackLabel(lbl, role)
 	return lbl
 end
 
+local main
+
+-- Keep GUI construction in a lexical block so its many UI locals do not remain
+-- active toward Luau's 200-local limit at the main-chunk level.
+do
 local gui = Instance.new("ScreenGui")
 gui.Name = "MasterDevHubV2"
 gui.ResetOnSpawn = false
@@ -849,8 +1137,12 @@ Hub.ThemePresets = {
 		Border = Color3.fromRGB(48, 54, 70),
 		Accent = Color3.fromRGB(99, 132, 255),
 		AccentSoft = Color3.fromRGB(42, 54, 92),
+		Success = Color3.fromRGB(46, 160, 105),
+		Warning = Color3.fromRGB(215, 155, 55),
+		Danger = Color3.fromRGB(205, 65, 75),
 		TextMain = Color3.fromRGB(238, 241, 248),
 		TextSub = Color3.fromRGB(155, 164, 184),
+		TextMuted = Color3.fromRGB(105, 114, 134),
 	},
 	CyberNeon = {
 		BgMain = Color3.fromRGB(12, 16, 24),
@@ -861,8 +1153,12 @@ Hub.ThemePresets = {
 		Border = Color3.fromRGB(0, 145, 135),
 		Accent = Color3.fromRGB(0, 255, 200),
 		AccentSoft = Color3.fromRGB(0, 70, 60),
+		Success = Color3.fromRGB(46, 180, 125),
+		Warning = Color3.fromRGB(235, 170, 65),
+		Danger = Color3.fromRGB(220, 75, 95),
 		TextMain = Color3.fromRGB(225, 255, 248),
 		TextSub = Color3.fromRGB(125, 210, 195),
+		TextMuted = Color3.fromRGB(80, 135, 130),
 	},
 }
 
@@ -1003,7 +1299,7 @@ function Hub.CreateNumberControl(parent, labelText, configKey, minVal, maxVal, o
 	return row, box
 end
 
-local main = Instance.new("Frame", gui)
+main = Instance.new("Frame", gui)
 main.Name = "MainWindow"
 main.Size = UDim2.new(0, 490, 0, 430)
 main.Position = UDim2.new(0.5, -245, 0.5, -215)
@@ -1022,7 +1318,7 @@ local titleLbl = Instance.new("TextLabel", header)
 titleLbl.Size = UDim2.new(1, -210, 1, 0)
 titleLbl.Position = UDim2.new(0, 12, 0, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "MASTER DEV HUB v2.0 (v10)"
+titleLbl.Text = "MASTER DEV HUB v2.0 (v10.1 FIXED)"
 titleLbl.TextColor3 = T.TextMain
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 12
@@ -1318,10 +1614,12 @@ btnPopConsole.MouseButton1Click:Connect(function()
 		end
 	end
 end)
+end
 
 -- ============================================================================
 -- ROUND TAB: ESP, SHIELD, AUTO-BUTTONS, RADAR, VENDING & SHOP STALLS
 -- ============================================================================
+do
 local roundScroll = Hub.TabScrolls.ROUND
 Hub.Round = {
 	EspMode = "OFF",
@@ -1364,11 +1662,13 @@ btnMoveMode.MouseButton1Click:Connect(function()
 	Hub.SaveConfig()
 end)
 
+table.insert(Hub.ResetCallbacks, function()
+	btnMoveMode.Text = "Move Mode: " .. (Hub.Config.MoveMode or "TELEPORT")
+end)
+
 Hub.CreateNumberControl(roundScroll, "Button Safe Dist / LoS (studs)", "ButtonSafeDist", 5, 120)
 Hub.CreateNumberControl(roundScroll, "Item Safe Dist / LoS (studs)", "ItemSafeDist", 5, 120)
-Hub.CreateNumberControl(roundScroll, "Repulsor Shield Radius (studs)", "ShieldTriggerDist", 5, 120, function(v)
-	Hub.Config.SafeRadius = v
-end)
+Hub.CreateNumberControl(roundScroll, "Repulsor Shield Radius (studs)", "ShieldTriggerDist", 5, 120)
 
 local radarCard = Instance.new("Frame", roundScroll)
 radarCard.Size = UDim2.new(1, 0, 0, 128)
@@ -1920,6 +2220,11 @@ btnShopFilter.MouseButton1Click:Connect(function()
 	refreshShopUI()
 end)
 
+table.insert(Hub.ResetCallbacks, function()
+	btnShopFilter.Text = "F: " .. (Hub.Config.ShopFilter or "ALL")
+	pcall(refreshShopUI)
+end)
+
 btnShopHL.MouseButton1Click:Connect(function()
 	Hub.Round.ShopEspOn = not Hub.Round.ShopEspOn
 	btnShopHL.Text = Hub.Round.ShopEspOn and "HL: ON" or "HL: OFF"
@@ -2139,15 +2444,15 @@ btnBtnESP.MouseButton1Click:Connect(Hub.Round.ToggleButtonESP)
 btnAutoBtn.MouseButton1Click:Connect(Hub.Round.ToggleAutoButtons)
 
 -- Wall-sliding repulsor shield helper
-local function applyWallSlidingRepulsion(char, root, entitiesFolder)
-	if Hub.Runtime.ActiveMoveCount > 0 or Hub.Runtime.ActiveDebuffLock then return end
+local function applyWallSlidingRepulsion(char, root)
+	if Hub.Runtime.ActiveMoveCount > 0 or Hub.Runtime.ActiveDebuffLock or Hub.Runtime.ShieldFallbackBusy then return end
 	local pushRadius = Hub.Config.ShieldTriggerDist or Hub.Config.SafeRadius or 20
 	local nearestRoot = nil
 	local nearestDist = math.huge
 
-	for _, ent in safeIpairs(entitiesFolder:GetChildren()) do
-		local entRoot = ent:IsA("Model") and (ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart) or ent
-		if entRoot and entRoot:IsA("BasePart") then
+	for _, threat in safeIpairs(Hub.GetThreatEntries()) do
+		local entRoot = threat.part
+		if entRoot and entRoot:IsA("BasePart") and entRoot.Parent then
 			local d = (root.Position - entRoot.Position).Magnitude
 			if d > 0.05 and d <= pushRadius and d < nearestDist then
 				nearestDist = d
@@ -2188,10 +2493,25 @@ local function applyWallSlidingRepulsion(char, root, entitiesFolder)
 	if bestDir and bestClearance > 2.2 then
 		root.AssemblyLinearVelocity = (bestDir * 44) + Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
 	else
-		-- Boxed-in fallback to safe tier
+		-- Boxed-in fallback: defer to the safe movement path off the Heartbeat callback.
 		local safeCF = Hub.FindSafestReturnCFrame(root.CFrame, nil, pushRadius)
-		if safeCF then
-			char:PivotTo(safeCF)
+		if safeCF and not Hub.Runtime.ShieldFallbackBusy then
+			Hub.Runtime.ShieldFallbackBusy = true
+			Hub.SafeSpawn("ShieldFallback", function()
+				local ok, moved = pcall(function()
+					if not Hub.Alive or not Hub.Round.ShieldOn or Hub.Runtime.ActiveDebuffLock then
+						return false
+					end
+					local c = player.Character
+					local r = c and c:FindFirstChild("HumanoidRootPart")
+					if not (c and r and r.Parent) then return false end
+					return Hub.SafeTeleport(c, safeCF)
+				end)
+				Hub.Runtime.ShieldFallbackBusy = false
+				if not ok then
+					Hub.Log("ERROR", "ROUND", "Shield fallback teleport error: " .. tostring(moved))
+				end
+			end)
 		end
 	end
 end
@@ -2204,8 +2524,8 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	local char = player.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 
-	if Hub.Round.ShieldOn and entitiesFolder and root and char then
-		applyWallSlidingRepulsion(char, root, entitiesFolder)
+	if Hub.Round.ShieldOn and root and char then
+		applyWallSlidingRepulsion(char, root)
 	end
 
 	scanCardThrottle += dt
@@ -2331,9 +2651,48 @@ table.insert(Hub.CleanupCallbacks, function()
 		end
 	end
 end)
+
+table.insert(Hub.ResetCallbacks, function()
+	Hub.Round.EspMode = "OFF"
+	espIdx = 1
+	btnEntESP.Text = "[X] Entity ESP: OFF"
+	btnEntESP.BackgroundColor3 = T.BgCard
+
+	Hub.Round.ShieldOn = false
+	btnShield.Text = "[C] Repulsion Shield: OFF"
+	btnShield.BackgroundColor3 = T.BgCard
+	Hub.RemoveHighlight("SelfShieldGlow")
+
+	Hub.Round.ButtonEspOn = false
+	btnBtnESP.Text = "[V] Button ESP: OFF"
+	btnBtnESP.BackgroundColor3 = T.BgCard
+
+	Hub.Round.AutoButtonsOn = false
+	btnAutoBtn.Text = "[B] Safe Auto-Buttons: OFF"
+	btnAutoBtn.BackgroundColor3 = T.BgCard
+
+	Hub.Round.VendingEspOn = false
+	btnVendESP.Text = "HL: OFF"
+	btnVendESP.BackgroundColor3 = T.BgCard
+	btnVendESP.TextColor3 = T.TextSub
+	pcall(refreshVendingUI)
+
+	Hub.Round.ShopEspOn = false
+	btnShopHL.Text = "HL: OFF"
+	btnShopHL.BackgroundColor3 = T.BgCard
+	btnShopHL.TextColor3 = T.TextSub
+	pcall(refreshShopUI)
+
+	Hub.Round.RadarVisible = true
+	radarCard.Visible = true
+	table.clear(Hub.Runtime.GuardedButtons)
+end)
+end
+
 -- ============================================================================
--- MASTER DEV HUB v2.0 (v10 FULL MERGE) | PART 3: ITEMS & LOBBY TABS
+-- MASTER DEV HUB v2.0 (v10.1 FIXED BUILD) | PART 3: ITEMS & LOBBY TABS
 -- ============================================================================
+do
 local itemsScroll = Hub.TabScrolls.ITEMS
 Hub.Items = {
 	Collecting = false,
@@ -2419,11 +2778,20 @@ btnDebuffLock.MouseButton1Click:Connect(function()
 	Hub.Config.DebuffMoveLock = not Hub.Config.DebuffMoveLock
 	btnDebuffLock.Text = "Debuff Lock: " .. (Hub.Config.DebuffMoveLock and "ON" or "OFF")
 	btnDebuffLock.BackgroundColor3 = Hub.Config.DebuffMoveLock and T.Success or T.BgCard
-	if not Hub.Config.DebuffMoveLock and Hub.Runtime.ActiveDebuffLock then
-		Hub.SetDebuffLock(false)
+	if not Hub.Config.DebuffMoveLock then
+		Hub.SetDebuffLock(false, "Debuff")
 	end
 	Hub.Log("DETAILED", "DEBUFF", "Debuff Move-Lock: " .. (Hub.Config.DebuffMoveLock and "ON" or "OFF"))
 	Hub.SaveConfig()
+end)
+
+table.insert(Hub.ResetCallbacks, function()
+	btnLurePolicy.Text = "Lure Items: " .. (Hub.Config.LureItemPolicy or "SAFE COLLECT")
+	btnDebuffLock.Text = "Debuff Lock: " .. (Hub.Config.DebuffMoveLock and "ON" or "OFF")
+	btnDebuffLock.BackgroundColor3 = Hub.Config.DebuffMoveLock and T.Success or T.BgCard
+	if not Hub.Config.DebuffMoveLock then
+		Hub.SetDebuffLock(false, "Debuff")
+	end
 end)
 
 local catListFrame = Instance.new("Frame", itemsScroll)
@@ -2661,37 +3029,87 @@ function Hub.Items.ToggleCollect()
 				table.insert(visitedSafeCFrames, targetCF)
 				task.wait(0.12)
 
-				local armedSafeHold = (safeTarget.lureImbued and policy == "SAFE COLLECT")
-				if armedSafeHold then
-					Hub.SetDebuffLock(true)
+				local safeHoldArmed = false
+				if safeTarget.lureImbued and policy == "SAFE COLLECT" then
+					Hub.SetDebuffLock(true, "SafeHold")
+					safeHoldArmed = true
 				end
 
 				if not Hub.IsCharacterAlive(char) then
-					if armedSafeHold then Hub.SetDebuffLock(false) end
+					if safeHoldArmed then
+						Hub.SetDebuffLock(false, "SafeHold")
+						safeHoldArmed = false
+					end
 					break
 				end
 
-				Hub.TriggerPrompt(safeTarget.prompt, function()
-					return not (Hub.Alive and Hub.Items.Collecting and Hub.IsCharacterAlive(char))
+				local interactionOk = true
+				local okCollect, collectErr = pcall(function()
+					local promptTriggered = Hub.TriggerPrompt(safeTarget.prompt, function()
+						return not (Hub.Alive and Hub.Items.Collecting and Hub.IsCharacterAlive(char))
+					end)
+					if not promptTriggered then
+						interactionOk = false
+						return
+					end
+
+					if safeHoldArmed then
+						-- Adaptive SAFE COLLECT hold: arm before the prompt, detect the
+						-- Lure pull debuff, then wait for it to clear after a short
+						-- grace window. Bounded timeout ensures SafeHold can never
+						-- deadlock the collector or BOOST heartbeat; cleanup below
+						-- releases only the collector-owned reason on every exit path.
+						local holdStart = os.clock()
+						local sawDebuff = false
+						local lastDebuffAt = nil
+						local firstDebuffWindow = 6.0
+						local safetyDeadline = holdStart + 45
+						while Hub.Alive and Hub.Items.Collecting and Hub.IsCharacterAlive(char) do
+							local active = Hub.HasActivePullDebuff()
+							local now = os.clock()
+							if active then
+								sawDebuff = true
+								lastDebuffAt = now
+							end
+							if sawDebuff then
+								if not active and (now - (lastDebuffAt or holdStart)) >= 0.8 then
+									break
+								end
+							elseif (now - holdStart) >= firstDebuffWindow then
+								break
+							end
+							if now >= safetyDeadline then
+								Hub.Log("BASIC", "ITEMS", "SAFE COLLECT hold timeout reached (45s); releasing SafeHold.")
+								break
+							end
+							task.wait(0.2)
+						end
+					end
 				end)
 
-				if armedSafeHold then
-					local waitTimer = 0
-					while Hub.Alive and (Hub.HasActivePullDebuff() or waitTimer < 1.2) and waitTimer < 12 do
-						task.wait(0.25)
-						waitTimer += 0.25
-					end
-					Hub.SetDebuffLock(false)
+				-- Collector owns only "SafeHold"; BOOST heartbeat owns "Debuff".
+				if safeHoldArmed then
+					Hub.SetDebuffLock(false, "SafeHold")
+					safeHoldArmed = false
 				end
 
-				collectedModels[safeTarget.model] = true
-				Hub.Items.RefreshUI()
+				if not okCollect then
+					interactionOk = false
+					Hub.Log("ERROR", "ITEMS", "SAFE COLLECT interaction error: " .. tostring(collectErr))
+				end
+
+				if interactionOk and Hub.Alive and Hub.Items.Collecting and Hub.IsCharacterAlive(player.Character) then
+					if safeTarget.prompt and safeTarget.prompt.Parent and safeTarget.prompt.Enabled then
+						Hub.Log("DEBUG", "ITEMS", "Item prompt still active after collection attempt: " .. safeTarget.name)
+					end
+					collectedModels[safeTarget.model] = true
+					Hub.Items.RefreshUI()
+				end
 				task.wait(0.25)
 			end
 
-			if Hub.Runtime.ActiveDebuffLock then
-				Hub.SetDebuffLock(false)
-			end
+			-- Only release collector-owned SafeHold; BOOST heartbeat owns Debuff.
+			Hub.SetDebuffLock(false, "SafeHold")
 			Hub.Items.Collecting = false
 			btnStartGrab.Text = "[L] START SAFE GRAB"
 			btnStartGrab.BackgroundColor3 = T.Success
@@ -2725,16 +3143,38 @@ btnAllItemESP.MouseButton1Click:Connect(function()
 	Hub.Items.RefreshUI()
 end)
 
+table.insert(Hub.ResetCallbacks, function()
+	Hub.Items.FilterMode = "ALL"
+	Hub.Items.AllEspOn = false
+	table.clear(Hub.Items.SelectedTypes)
+	table.clear(Hub.Items.EspTypes)
+	btnItemMode.Text = "Mode: COLLECT ALL"
+	btnItemMode.BackgroundColor3 = T.AccentSoft
+	btnAllItemESP.Text = "ESP: ALL OFF"
+	btnAllItemESP.BackgroundColor3 = T.BgCard
+	btnAllItemESP.TextColor3 = T.TextSub
+	if Hub.Items and Hub.Items.RefreshUI then
+		pcall(Hub.Items.RefreshUI, "Idle")
+	end
+end)
+
 Hub.SafeSpawn("ItemsRefreshLoop", function()
 	while Hub.Alive do
 		Hub.Items.RefreshUI()
 		task.wait(1)
 	end
 end)
+end
+
+-- Shared helper used by Auto-Dig and player status formatting.
+local function stripRichText(str)
+	return (tostring(str or ""):gsub("<[^>]+>", ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
 
 -- ============================================================================
 -- LOBBY TAB: AUTO-DIG (HYBRID CALIBRATION), CAT QUEST & ANTI-AFK [N]
 -- ============================================================================
+do
 local lobbyScroll = Hub.TabScrolls.LOBBY
 Hub.Lobby = {
 	AutoDigOn = false,
@@ -2778,12 +3218,37 @@ local btnSyncBoth = Hub.MakeButton(lobbyScroll, "START BOTH (NON-CLASHING TURN-T
 btnSyncBoth.Size = UDim2.new(1, 0, 0, 26)
 btnSyncBoth.TextSize = 10
 
+local function syncLobbyAutomationButtons()
+	btnAutoDig.Text = "[P] Memory Auto-Dig: " .. (Hub.Lobby.AutoDigOn and "ON" or "OFF")
+	btnAutoDig.BackgroundColor3 = Hub.Lobby.AutoDigOn and T.Success or T.BgCard
+	btnAutoCat.Text = "[K] Cat Quest Cycle: " .. (Hub.Lobby.AutoCatOn and "ON" or "OFF")
+	btnAutoCat.BackgroundColor3 = Hub.Lobby.AutoCatOn and T.Success or T.BgCard
+	local bothOn = Hub.Lobby.AutoDigOn and Hub.Lobby.AutoCatOn
+	btnSyncBoth.Text = bothOn and "STOP BOTH LOBBY AUTOMATIONS" or "START BOTH (NON-CLASHING TURN-TAKING)"
+	btnSyncBoth.BackgroundColor3 = bothOn and T.Danger or T.AccentSoft
+end
+
+table.insert(Hub.ResetCallbacks, function()
+	-- RESET ALL stops active lobby automations safely (their loops observe these flags).
+	if Hub.Lobby.AutoDigOn and Hub.Lobby.ToggleAutoDig then
+		Hub.Lobby.ToggleAutoDig()
+	end
+	if Hub.Lobby.AutoCatOn and Hub.Lobby.ToggleAutoCat then
+		Hub.Lobby.ToggleAutoCat()
+	end
+	syncLobbyAutomationButtons()
+end)
+
 Hub.CreateNumberControl(lobbyScroll, "Dig Animation Delay (sec)", "DigDelay", 0.2, 5.0)
 
 local function syncAntiAfkUi()
 	btnAntiAfk.Text = "[N] Anti-AFK: " .. (Hub.Config.AntiAfkEnabled and "ON" or "OFF")
 	btnAntiAfk.BackgroundColor3 = Hub.Config.AntiAfkEnabled and T.Success or T.BgCard
 end
+
+table.insert(Hub.ResetCallbacks, function()
+	syncAntiAfkUi()
+end)
 
 function Hub.Lobby.ToggleAntiAfk()
 	Hub.Config.AntiAfkEnabled = not Hub.Config.AntiAfkEnabled
@@ -2820,16 +3285,15 @@ Hub.SafeSpawn("AntiAfkHeartbeat", function()
 	end
 end)
 
-local columnHeights = {}
-local prunedCeiling = {}
-local isPitCalibrated = false
+local SAND_MAX_LAYERS = 16
+local SAND_SAMPLE_COORDS = {{0, 0}, {-4, -4}, {5, 4}}
+local columnHeights = {} -- [key] = exact remaining top layer (nil = not yet resolved)
+local prunedCeiling = {} -- [key] = proven upper bound of remaining top layer
+local detectedCeiling = nil -- highest filled layer seen during current pit pass
+local calibrationDone = false
 local isRecentlyDigging = false
 local sessionLoot = {}
 local lastKnownMoney = player:GetAttribute("Money") or 0
-
-local function stripRichText(str)
-	return (tostring(str or ""):gsub("<[^>]+>", ""):gsub("^%s+", ""):gsub("%s+$", ""))
-end
 
 local function recordDigLoot(rawName, amount)
 	if not (Hub.Lobby.AutoDigOn or isRecentlyDigging) then return end
@@ -2918,11 +3382,20 @@ local function ensureShovelEquipped()
 	return false
 end
 
+local function isDigRunActive()
+	return Hub.Alive and Hub.Lobby.AutoDigOn
+end
+
 local function probeDigCellWithEarlyDrop(digRemote, x, y, z)
 	local before = player:GetAttribute("Digs") or 0
-	digRemote:FireServer({X = x, Y = y, Z = z})
+	if before <= 0 then return false, 0 end
+	local fired = pcall(function()
+		digRemote:FireServer({X = x, Y = y, Z = z})
+	end)
+	if not fired then return false, before end
+
 	local elapsed = 0
-	while elapsed < 0.24 do
+	while elapsed < 0.3 do
 		task.wait(0.04)
 		elapsed += 0.04
 		local cur = player:GetAttribute("Digs") or 0
@@ -2930,57 +3403,235 @@ local function probeDigCellWithEarlyDrop(digRemote, x, y, z)
 			return true, cur
 		end
 	end
-	return false, player:GetAttribute("Digs") or 0
+	return false, player:GetAttribute("Digs") or before
 end
 
 local function getNeighborSeedY(x, z, fallback)
 	local neighbors = {
 		{x + 1, z}, {x - 1, z}, {x, z + 1}, {x, z - 1},
 	}
+	local best = nil
 	for _, n in ipairs(neighbors) do
 		local h = columnHeights[n[1] .. "," .. n[2]]
-		if type(h) == "number" then
-			return h
+		if type(h) == "number" and (best == nil or h > best) then
+			best = h
 		end
 	end
-	return fallback
+	if best ~= nil then
+		return best
+	end
+	return math.max(0, tonumber(fallback) or 0)
 end
 
-local function calibrateColumnBoundary(digRemote, x, z, maxCap)
-	local key = x .. "," .. z
-	local cap = math.min(maxCap or 16, prunedCeiling[key] or 16)
-	local seed = math.clamp(columnHeights[key] or getNeighborSeedY(x, z, cap), 1, cap)
+local function resetDigCalibration()
+	table.clear(columnHeights)
+	table.clear(prunedCeiling)
+	detectedCeiling = nil
+	calibrationDone = false
+end
 
-	local dugAtSeed, digsLeft = probeDigCellWithEarlyDrop(digRemote, x, seed, z)
-	if dugAtSeed then
-		prunedCeiling[key] = math.min(prunedCeiling[key] or cap, seed - 1)
-		columnHeights[key] = seed - 1
-		return seed - 1, true, digsLeft
+-- Warm-started monotonic boundary solver for one column.
+-- Column layers are filled from 1..top and empty above top.
+-- It uses the neighbor/warm seed to avoid re-scanning empty air above the pit:
+--   1) probe seed+1 upward until an empty layer is found (proves top <= seed),
+--   2) otherwise walk down from seed to the first filled layer (which digs it).
+-- Optional minDigY keeps sweep-time resolution from digging below the layer
+-- currently being swept; columns with top < minDigY return status "below" and
+-- are resolved again on a lower sweep layer.
+local function resolveColumnBoundary(digRemote, x, z, seed, maxLayers, minDigY)
+	local key = x .. "," .. z
+	minDigY = math.max(1, math.floor(tonumber(minDigY) or 1))
+	local cap = math.min(maxLayers or SAND_MAX_LAYERS, prunedCeiling[key] or SAND_MAX_LAYERS)
+	if cap < minDigY then
+		if minDigY <= 1 then
+			columnHeights[key] = 0
+			prunedCeiling[key] = 0
+			return 0, player:GetAttribute("Digs") or 0, false, "resolved"
+		end
+		return nil, player:GetAttribute("Digs") or 0, false, "below"
+	end
+	seed = math.floor(tonumber(seed) or cap)
+	seed = math.clamp(seed, 0, cap)
+	if seed < minDigY then seed = minDigY end
+	local digsLeft = player:GetAttribute("Digs") or 0
+	local hadUpperFill = false
+
+	if seed < cap then
+		local y = seed + 1
+		while y <= cap do
+			if not isDigRunActive() or digsLeft <= 0 then
+				return nil, digsLeft, false, "abort"
+			end
+			local dug, after = probeDigCellWithEarlyDrop(digRemote, x, y, z)
+			digsLeft = after
+			if not dug then
+				prunedCeiling[key] = math.min(prunedCeiling[key] or cap, y - 1)
+				break
+			end
+			hadUpperFill = true
+			detectedCeiling = math.max(detectedCeiling or 0, y)
+			Hub.Log("DETAILED", "AutoDig", string.format("Upper probe dug (%d,%d,%d) | Digs left: %d", x, y, z, after))
+			task.wait(Hub.Config.DigDelay)
+			y += 1
+		end
+		if hadUpperFill then
+			columnHeights[key] = seed
+			prunedCeiling[key] = math.min(prunedCeiling[key] or seed, seed)
+			return seed, digsLeft, true, "resolved"
+		end
 	end
 
-	-- Empty at seed: prune upper layers and binary-search downward for a filled layer
-	prunedCeiling[key] = math.min(prunedCeiling[key] or cap, seed - 1)
-	local lo, hi = 1, seed - 1
-	local foundTop = 0
-	while lo <= hi do
-		if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then
+	local y = seed
+	while y >= minDigY do
+		if not isDigRunActive() or digsLeft <= 0 then
+			prunedCeiling[key] = math.min(prunedCeiling[key] or cap, seed)
+			return nil, digsLeft, false, "abort"
+		end
+		local dug, after = probeDigCellWithEarlyDrop(digRemote, x, y, z)
+		digsLeft = after
+		if dug then
+			local remain = y - 1
+			columnHeights[key] = remain
+			prunedCeiling[key] = math.min(prunedCeiling[key] or y, remain)
+			detectedCeiling = math.max(detectedCeiling or 0, y)
+			Hub.Log("DETAILED", "AutoDig", string.format("Boundary resolved (%d,%d,%d) -> top Y=%d | Digs left: %d", x, y, z, remain, after))
+			task.wait(Hub.Config.DigDelay)
+			return remain, digsLeft, true, "resolved"
+		end
+		prunedCeiling[key] = math.min(prunedCeiling[key] or cap, y - 1)
+		y -= 1
+	end
+
+	if minDigY <= 1 then
+		columnHeights[key] = 0
+		prunedCeiling[key] = 0
+		return 0, digsLeft, false, "resolved"
+	end
+	prunedCeiling[key] = math.min(prunedCeiling[key] or (minDigY - 1), minDigY - 1)
+	return nil, digsLeft, false, "below"
+end
+
+local function calibratePitSamples(digRemote)
+	local resolvedAny = false
+	for _, coord in ipairs(SAND_SAMPLE_COORDS) do
+		if not isDigRunActive() or (player:GetAttribute("Digs") or 0) <= 0 then break end
+		local sx, sz = coord[1], coord[2]
+		local key = sx .. "," .. sz
+		if columnHeights[key] == nil then
+			local seed = detectedCeiling or SAND_MAX_LAYERS
+			local remain, digsLeft, dug = resolveColumnBoundary(digRemote, sx, sz, seed, SAND_MAX_LAYERS)
+			if remain ~= nil then
+				resolvedAny = true
+				Hub.Log("DETAILED", "AutoDig", string.format("Sample (%d,%d) resolved -> remaining top %d | Digs: %d", sx, sz, remain, digsLeft or 0))
+			end
+		else
+			resolvedAny = true
+		end
+	end
+	if resolvedAny then calibrationDone = true end
+	return calibrationDone
+end
+
+local function inspectDigGrid()
+	local maxH = 0
+	local unknown = 0
+	for x = -4, 5 do
+		for z = -4, 4 do
+			local h = columnHeights[x .. "," .. z]
+			if h == nil then
+				unknown += 1
+			elseif h > maxH then
+				maxH = h
+			end
+		end
+	end
+	return maxH, unknown
+end
+
+local function runDigSweep(digRemote)
+	local maxExact, unknown = inspectDigGrid()
+	local maxStartY = math.max(maxExact, detectedCeiling or 0)
+	if maxStartY <= 0 then
+		if unknown > 0 then
+			maxStartY = SAND_MAX_LAYERS
+		else
+			return false, true
+		end
+	end
+
+	local dugAny = false
+	local aborted = false
+
+	for y = maxStartY, 1, -1 do
+		if aborted or not isDigRunActive() or (player:GetAttribute("Digs") or 0) <= 0 then
+			aborted = true
 			break
 		end
-		local mid = math.floor((lo + hi) / 2)
-		local dugMid, remMid = probeDigCellWithEarlyDrop(digRemote, x, mid, z)
-		if dugMid then
-			foundTop = mid - 1
-			prunedCeiling[key] = mid - 1
-			lo = mid + 1
-			digsLeft = remMid
-		else
-			prunedCeiling[key] = math.min(prunedCeiling[key] or mid - 1, mid - 1)
-			hi = mid - 1
+		local layerDug = false
+		for x = -4, 5 do
+			if aborted or not isDigRunActive() or (player:GetAttribute("Digs") or 0) <= 0 then
+				aborted = true
+				break
+			end
+			for z = -4, 4 do
+				if aborted or not isDigRunActive() or (player:GetAttribute("Digs") or 0) <= 0 then
+					aborted = true
+					break
+				end
+				local key = x .. "," .. z
+				local top = columnHeights[key]
+				if top == nil then
+					local cap = prunedCeiling[key]
+					if cap and cap < y then
+						-- Already proven empty at this layer; wait for a lower layer.
+					else
+						local fallbackSeed = math.max(detectedCeiling or 0, maxStartY, y)
+						local seed = math.max(getNeighborSeedY(x, z, fallbackSeed), fallbackSeed)
+						local _, _, dug, status = resolveColumnBoundary(digRemote, x, z, seed, SAND_MAX_LAYERS, y)
+						if status == "abort" then
+							aborted = true
+							break
+						end
+						if dug then
+							dugAny = true
+							layerDug = true
+						end
+						top = columnHeights[key]
+					end
+				end
+
+				-- If the resolved top is still exactly this layer, dig it now.
+				-- (When resolveColumnBoundary already dug this layer, top is y-1.)
+				if top and top > 0 and y == top then
+					local dug, after = probeDigCellWithEarlyDrop(digRemote, x, y, z)
+					if dug then
+						dugAny = true
+						layerDug = true
+						columnHeights[key] = y - 1
+						prunedCeiling[key] = math.min(prunedCeiling[key] or y, y - 1)
+						Hub.Log("DETAILED", "AutoDig", string.format("Layer Y=%d | Dug (%d,%d,%d) | Digs left: %d", y, x, y, z, after))
+						task.wait(Hub.Config.DigDelay)
+					else
+						-- Exact height was stale (e.g. pit reset); lower it safely instead of spamming.
+						columnHeights[key] = y - 1
+						prunedCeiling[key] = math.min(prunedCeiling[key] or y, y - 1)
+					end
+				end
+			end
+		end
+		if layerDug then
+			Hub.Log("DEBUG", "AutoDig", string.format("Finished sweep pass on layer Y=%d", y))
 		end
 	end
 
-	columnHeights[key] = foundTop
-	return foundTop, false, digsLeft
+	local cleared = false
+	if not aborted then
+		local maxAfter, unknownAfter = inspectDigGrid()
+		if maxAfter <= 0 and unknownAfter == 0 then
+			cleared = true
+		end
+	end
+	return dugAny, cleared
 end
 
 local function runAutoDigLoop()
@@ -2991,13 +3642,24 @@ local function runAutoDigLoop()
 		return
 	end
 
+	local waitedForRecharge = false
+
 	while Hub.Alive and Hub.Lobby.AutoDigOn do
 		local digs = player:GetAttribute("Digs") or 0
-		lobbyStatusLbl.Text = string.format("Lobby Lock: %s | Digs: %d", tostring(Hub.LobbyLock or "IDLE"), digs)
+		if lobbyStatusLbl and lobbyStatusLbl.Parent then
+			lobbyStatusLbl.Text = string.format("Lobby Lock: %s | Digs: %d", tostring(Hub.LobbyLock or "IDLE"), digs)
+		end
 
 		if digs <= 0 then
+			waitedForRecharge = true
 			task.wait(2)
 			continue
+		end
+
+		if waitedForRecharge then
+			waitedForRecharge = false
+			resetDigCalibration()
+			Hub.Log("DETAILED", "AutoDig", "Digs recharged—recalibrating current pit surface.")
 		end
 
 		if Hub.LobbyLock ~= nil and Hub.LobbyLock ~= "DIG" then
@@ -3010,121 +3672,57 @@ local function runAutoDigLoop()
 		isRecentlyDigging = true
 
 		if ensureShovelEquipped() then
-			if not isPitCalibrated then
-				Hub.Log("DETAILED", "AutoDig", "Calibrating pit surface with strided multi-column sampling...")
-				local sampleCoords = {{-4, -4}, {1, 0}, {5, 4}, {-4, 4}, {5, -4}}
-				local coarseSteps = {16, 13, 10, 7, 4, 1}
-				local calibratedAny = false
-
-				for _, coord in ipairs(sampleCoords) do
-					if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
-					local sx, sz = coord[1], coord[2]
-					local skey = sx .. "," .. sz
-					for _, y in ipairs(coarseSteps) do
-						if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
-						local dug, after = probeDigCellWithEarlyDrop(digRemote, sx, y, sz)
-						if dug then
-							calibratedAny = true
-							local topLayer = math.min(16, y)
-							for gx = -4, 5 do
-								for gz = -4, 4 do
-									local gkey = gx .. "," .. gz
-									if columnHeights[gkey] == nil then
-										columnHeights[gkey] = topLayer
-									end
-								end
-							end
-							columnHeights[skey] = y - 1
-							prunedCeiling[skey] = y - 1
-							Hub.Log("DETAILED", "AutoDig", string.format("Calibrated at (%d,%d) Y=%d | Digs: %d", sx, sz, y, after))
-							task.wait(Hub.Config.DigDelay)
-							break
-						else
-							prunedCeiling[skey] = math.min(prunedCeiling[skey] or (y - 1), y - 1)
-						end
-					end
-					if calibratedAny then break end
-				end
-				isPitCalibrated = true
-			end
-
-			local maxStartY = 16
-			for _, h in pairs(columnHeights) do
-				if type(h) == "number" and h > maxStartY then
-					maxStartY = h
-				end
-			end
-
-			local dugAny = false
-			for y = maxStartY, 1, -1 do
-				if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
-				local layerDug = false
-				for x = -4, 5 do
-					if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
-					for z = -4, 4 do
-						if not (Hub.Alive and Hub.Lobby.AutoDigOn) or (player:GetAttribute("Digs") or 0) <= 0 then break end
-						local key = x .. "," .. z
-						local cap = prunedCeiling[key] or maxStartY
-						if y > cap then
-							continue
-						end
-						local colTop = columnHeights[key]
-						if colTop == nil then
-							colTop = getNeighborSeedY(x, z, cap)
-							columnHeights[key] = colTop
-						end
-						if colTop <= 0 then
-							continue
-						end
-						if y <= colTop then
-							local dug, after = probeDigCellWithEarlyDrop(digRemote, x, y, z)
-							if dug then
-								dugAny = true
-								layerDug = true
-								columnHeights[key] = y - 1
-								prunedCeiling[key] = math.min(prunedCeiling[key] or (y - 1), y - 1)
-								Hub.Log("DETAILED", "AutoDig", string.format("Layer Y=%d | Dug (%d,%d,%d) | Digs left: %d", y, x, y, z, after))
-								task.wait(Hub.Config.DigDelay)
-							else
-								prunedCeiling[key] = math.min(prunedCeiling[key] or (y - 1), y - 1)
-								if y <= columnHeights[key] then
-									columnHeights[key] = y - 1
-								end
-							end
-						end
-					end
-				end
-				if layerDug then
-					Hub.Log("DEBUG", "AutoDig", string.format("Finished sweep pass on layer Y=%d", y))
-				end
+			if not calibrationDone then
+				Hub.Log("DETAILED", "AutoDig", "Calibrating pit surface with warm-started multi-column sampling...")
+				calibratePitSamples(digRemote)
 			end
 
 			if (player:GetAttribute("Digs") or 0) <= 0 then
-				task.wait(1.2)
-				printDigSummary()
-				Hub.Log("BASIC", "AutoDig", "All digs spent! Waiting for 3m recharge...")
-			elseif not dugAny then
-				isPitCalibrated = false
-				table.clear(columnHeights)
-				table.clear(prunedCeiling)
-				Hub.Log("DEBUG", "AutoDig", "No blocks dug in pass; resetting calibration.")
+				if Hub.Alive and Hub.Lobby.AutoDigOn then
+					task.wait(1.2)
+					printDigSummary()
+					Hub.Log("BASIC", "AutoDig", "All digs spent! Waiting for 3m recharge...")
+				end
+			elseif calibrationDone then
+				local dugAny, cleared = runDigSweep(digRemote)
+				local remaining = player:GetAttribute("Digs") or 0
+				if remaining <= 0 then
+					task.wait(1.2)
+					printDigSummary()
+					Hub.Log("BASIC", "AutoDig", "All digs spent! Waiting for 3m recharge...")
+				elseif cleared then
+					resetDigCalibration()
+					Hub.Log("BASIC", "AutoDig", "Pit fully cleared! Waiting for reset...")
+					task.wait(2)
+				elseif not dugAny then
+					resetDigCalibration()
+					Hub.Log("DEBUG", "AutoDig", "No blocks dug in pass; resetting calibration and rescanning...")
+					task.wait(1.5)
+				else
+					Hub.Log("DEBUG", "AutoDig", string.format("Sweep pass complete. Digs left: %d", remaining))
+					task.wait(0.35)
+				end
 			end
+		else
+			Hub.Log("DEBUG", "AutoDig", "Shovel not equipped; will retry...")
+			task.wait(1)
 		end
 
 		isRecentlyDigging = false
 		if Hub.LobbyLock == "DIG" then Hub.LobbyLock = nil end
-		task.wait(1)
+		task.wait(0.5)
 	end
 
+	isRecentlyDigging = false
 	if Hub.LobbyLock == "DIG" then Hub.LobbyLock = nil end
 end
 
 function Hub.Lobby.ToggleAutoDig()
 	Hub.Lobby.AutoDigOn = not Hub.Lobby.AutoDigOn
-	btnAutoDig.Text = "[P] Memory Auto-Dig: " .. (Hub.Lobby.AutoDigOn and "ON" or "OFF")
-	btnAutoDig.BackgroundColor3 = Hub.Lobby.AutoDigOn and T.Success or T.BgCard
+	syncLobbyAutomationButtons()
 	Hub.Log("BASIC", "LOBBY", "Memory Auto-Dig: " .. (Hub.Lobby.AutoDigOn and "ON" or "OFF"))
 	if Hub.Lobby.AutoDigOn then
+		resetDigCalibration()
 		lastKnownMoney = player:GetAttribute("Money") or 0
 		table.clear(sessionLoot)
 		Hub.SafeSpawn("AutoDig", runAutoDigLoop)
@@ -3139,122 +3737,510 @@ local COUNTER_STAND_POS = Vector3.new(98.7, 35.5, 62.5)
 local CAT_COOLDOWN_SEC = 605
 local nextCatReadyTime = 0
 
-local function clickGuiBtn(btn)
-	if not (btn and btn.Visible) then return false end
-	if firesignal then
-		pcall(function() firesignal(btn.MouseButton1Click) end)
-		pcall(function() firesignal(btn.Activated) end)
+local function clickGuiBtn(btn, forceVirtual)
+	if not (btn and btn.Parent and btn.Visible) then return false end
+	local clicked = false
+	if not forceVirtual and type(firesignal) == "function" then
+		local okClick = pcall(function()
+			firesignal(btn.MouseButton1Click)
+		end)
+		pcall(function()
+			firesignal(btn.Activated)
+		end)
+		clicked = okClick
 	end
-	local pos = btn.AbsolutePosition + (btn.AbsoluteSize / 2)
-	VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
-	task.wait(0.06)
-	VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+	if not clicked then
+		clicked = pcall(function()
+			local pos = btn.AbsolutePosition + (btn.AbsoluteSize / 2)
+			VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+			task.wait(0.06)
+			VirtualInputManager:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+		end)
+	end
+	return clicked
+end
+
+local function isGuiTreeVisible(obj)
+	if not (obj and obj.Parent) then return false end
+	local cur = obj
+	while cur and cur ~= playerGui do
+		if cur:IsA("GuiObject") and cur.Visible == false then return false end
+		if cur:IsA("LayerCollector") and cur.Enabled == false then return false end
+		cur = cur.Parent
+	end
 	return true
+end
+
+local function isUnderMasterHubGui(obj)
+	local cur = obj
+	while cur and cur ~= playerGui do
+		if tostring(cur.Name) == "MasterDevHubV2" then return true end
+		cur = cur.Parent
+	end
+	return false
 end
 
 local function restorePlayerUIState()
 	pcall(function()
 		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, true)
 	end)
+	local newGui = playerGui:FindFirstChild("NewGuiV2")
+	if newGui then
+		for _, desc in safeIpairs(newGui:GetDescendants()) do
+			if desc:IsA("GuiObject") and string.lower(tostring(desc.Name or "")) == "inventoryframe" then
+				pcall(function() desc.Visible = true end)
+			end
+		end
+	end
+end
+
+local function hideCatDialogs()
+	local newGui = playerGui:FindFirstChild("NewGuiV2")
+	if not newGui then return end
+	for _, desc in safeIpairs(newGui:GetDescendants()) do
+		if desc:IsA("GuiObject") and string.find(string.lower(tostring(desc.Name or "")), "dialog", 1, true) then
+			pcall(function() desc.Visible = false end)
+		end
+	end
 end
 
 local function closeCatDialog()
-	local newGui = playerGui:FindFirstChild("NewGuiV2")
-	local dialog = newGui and newGui:FindFirstChild("DialogFrame")
-	if dialog then dialog.Visible = false end
+	hideCatDialogs()
 	restorePlayerUIState()
-	Hub.UnfreezeCharacter(player.Character)
+	pcall(function() Hub.UnfreezeCharacter(player.Character) end)
 end
+
+local function collectDialogButtons(root)
+	local out = {}
+	if not root then return out end
+	for _, desc in safeIpairs(root:GetDescendants()) do
+		if desc:IsA("GuiButton") and isGuiTreeVisible(desc) then
+			local label = ""
+			local okText, rawText = pcall(function() return desc.Text end)
+			if okText and type(rawText) == "string" then
+				label = stripRichText(rawText)
+			end
+			if label == "" then
+				for _, sub in safeIpairs(desc:GetDescendants()) do
+					if sub:IsA("TextLabel") then
+						local subText = stripRichText(sub.Text or "")
+						if subText ~= "" then
+							label = subText
+							break
+						end
+					end
+				end
+			end
+			if label == "" then
+				label = tostring(desc.Name or "")
+			end
+			table.insert(out, { button = desc, label = label })
+		end
+	end
+	return out
+end
+
+local function findActiveCatDialog()
+	local roots = {}
+	for _, desc in safeIpairs(playerGui:GetDescendants()) do
+		if desc:IsA("GuiObject") and not isUnderMasterHubGui(desc)
+			and string.find(string.lower(tostring(desc.Name or "")), "dialog", 1, true)
+			and isGuiTreeVisible(desc) then
+			table.insert(roots, desc)
+		end
+	end
+	table.sort(roots, function(a, b)
+		local an = string.lower(tostring(a.Name or ""))
+		local bn = string.lower(tostring(b.Name or ""))
+		local aExact = (an == "dialogframe") and 1 or 0
+		local bExact = (bn == "dialogframe") and 1 or 0
+		if aExact ~= bExact then return aExact > bExact end
+		return #(a:GetDescendants()) > #(b:GetDescendants())
+	end)
+	for _, root in ipairs(roots) do
+		local buttons = collectDialogButtons(root)
+		if #buttons > 0 then
+			return root, buttons
+		end
+	end
+	return nil, {}
+end
+
+local function findCatDummy()
+	local npcs = Workspace:FindFirstChild("NPCs")
+	local candidates = {}
+	if npcs then
+		local direct = npcs:FindFirstChild("Cat Dummy")
+		if direct and direct:IsA("Model") then
+			table.insert(candidates, direct)
+		end
+		for _, desc in safeIpairs(npcs:GetDescendants()) do
+			if desc:IsA("Model") then
+				local n = string.lower(tostring(desc.Name or ""))
+				if n == "cat dummy" or (string.find(n, "cat", 1, true) and string.find(n, "dummy", 1, true)) then
+					table.insert(candidates, desc)
+				end
+			end
+		end
+	end
+	if #candidates == 0 then
+		for _, desc in safeIpairs(Workspace:GetDescendants()) do
+			if desc:IsA("Model") then
+				local n = string.lower(tostring(desc.Name or ""))
+				if n == "cat dummy" or (string.find(n, "cat", 1, true) and string.find(n, "dummy", 1, true)) then
+					table.insert(candidates, desc)
+				end
+			end
+		end
+	end
+	local best, bestScore = nil, -1
+	for _, model in ipairs(candidates) do
+		if model.Parent then
+			local score = 0
+			if string.lower(tostring(model.Name or "")) == "cat dummy" then score += 4 end
+			for _, desc in safeIpairs(model:GetDescendants()) do
+				if desc:IsA("ProximityPrompt") then
+					score += 3
+					if string.find(string.lower(tostring(desc.Name or "")), "dialog", 1, true) then
+						score += 2
+					end
+					if desc.Enabled then score += 1 end
+				elseif desc:IsA("BasePart") then
+					score += 0.1
+				end
+			end
+			if score > bestScore then
+				best = model
+				bestScore = score
+			end
+		end
+	end
+	return best
+end
+
+local function findCatPrompt(catDummy, head)
+	local prompts = {}
+	local roots = {}
+	if catDummy then table.insert(roots, catDummy) end
+	if head and head.Parent ~= catDummy then table.insert(roots, head) end
+	if catDummy then
+		for _, desc in safeIpairs(catDummy:GetDescendants()) do
+			if desc:IsA("ProximityPrompt") then
+				table.insert(prompts, desc)
+			end
+		end
+	end
+	if #prompts == 0 and head then
+		local prompt = head:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if prompt then table.insert(prompts, prompt) end
+	end
+	local best, bestScore = nil, -1
+	for _, p in ipairs(prompts) do
+		if p.Parent then
+			local score = 0
+			if p.Enabled then score += 4 end
+			local pn = string.lower(tostring(p.Name or ""))
+			if string.find(pn, "dialog", 1, true) then score += 3 end
+			local act = string.lower(tostring(p.ActionText or ""))
+			if act == "talk" or act == "speak" or act == "interact" or act == "dialog" then score += 2 end
+			if score > bestScore then
+				best = p
+				bestScore = score
+			end
+		end
+	end
+	return best
+end
+
+local function triggerCatPrompt(prompt, abortCheckFn, preferFirePrompt)
+	if not (prompt and prompt.Parent and prompt.Enabled) then return false end
+	local oldLoS = nil
+	pcall(function()
+		oldLoS = prompt.RequiresLineOfSight
+		if prompt.RequiresLineOfSight then
+			prompt.RequiresLineOfSight = false
+		end
+	end)
+	local ok = false
+	if preferFirePrompt and type(fireproximityprompt) == "function" then
+		ok = pcall(fireproximityprompt, prompt)
+	end
+	if not ok and type(Hub.TriggerPrompt) == "function" then
+		local good, res = pcall(Hub.TriggerPrompt, prompt, abortCheckFn)
+		ok = good and res == true
+	end
+	if not ok and type(fireproximityprompt) == "function" then
+		ok = pcall(fireproximityprompt, prompt)
+	end
+	if prompt and prompt.Parent and oldLoS ~= nil then
+		pcall(function() prompt.RequiresLineOfSight = oldLoS end)
+	end
+	return ok
+end
+
+local function labelMatchesWord(text, word)
+	if #word <= 3 then
+		return text == word or string.find(text, "%f[%a]" .. word .. "%f[%A]") ~= nil
+	end
+	return string.find(text, word, 1, true) ~= nil
+end
+
+local CAT_DIALOG_NEGATIVES = {
+	"leave", "cancel", "decline", "exit", "close", "back", "never",
+	"later", "bye", "goodbye", "refuse", "reject", "not now", "dont", "don't",
+	"no", "nope", "stop", "wait",
+}
+local CAT_ACCEPT_POSITIVES = {
+	{"drink", 12}, {"accept", 10}, {"do it", 7}, {"i will", 6}, {"start", 6},
+	{"take", 5}, {"quest", 5}, {"find", 4}, {"help", 4}, {"sure", 4},
+	{"yes", 3}, {"ok", 2}, {"okay", 2}, {"please", 3}, {"continue", 4},
+	{"cat", 2}, {"adventure", 2}, {"begin", 4},
+}
+local CAT_TURNIN_POSITIVES = {
+	{"turn in", 12}, {"turnin", 12}, {"hand in", 11}, {"complete", 10},
+	{"finish", 9}, {"submit", 9}, {"deliver", 8}, {"claim", 7},
+	{"reward", 6}, {"return", 4}, {"done", 5}, {"yes", 3}, {"ok", 2},
+	{"okay", 2}, {"sure", 3}, {"thank", 3}, {"give", 4}, {"collect", 4},
+}
+
+local function scoreDialogLabel(label, mode)
+	local text = string.lower(tostring(label or ""))
+	if text == "" then return -999, true end
+	local negative = false
+	for _, word in ipairs(CAT_DIALOG_NEGATIVES) do
+		if labelMatchesWord(text, word) then
+			negative = true
+			break
+		end
+	end
+	local positives = (mode == "TURNIN") and CAT_TURNIN_POSITIVES or CAT_ACCEPT_POSITIVES
+	local score = 0
+	for _, pair in ipairs(positives) do
+		if string.find(text, pair[1], 1, true) then
+			score += pair[2]
+		end
+	end
+	if negative then score -= 30 end
+	return score, negative
+end
+
+local function chooseDialogButton(buttons, mode, clickCounts)
+	local best, bestScore, bestNegative = nil, -999, true
+	for _, entry in ipairs(buttons) do
+		local score, negative = scoreDialogLabel(entry.label, mode)
+		local key = string.lower(entry.label or "")
+		score -= ((clickCounts and clickCounts[key]) or 0) * 8
+		if score > bestScore then
+			best = entry
+			bestScore = score
+			bestNegative = negative
+		end
+	end
+	if best and #buttons == 1 and not bestNegative and bestScore <= 0 then
+		bestScore = 1
+	end
+	if not best or bestNegative or bestScore <= 0 then
+		return nil, bestScore
+	end
+	return best, bestScore
+end
+
+local getActiveCats -- forward declaration used by interact verification
 
 local function interactWithCatDummy(mode)
 	local char = player.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
-	local npcs = Workspace:FindFirstChild("NPCs")
-	local catDummy = npcs and npcs:FindFirstChild("Cat Dummy")
-	local head = catDummy and catDummy:FindFirstChild("Head")
-	local prompt = head and (head:FindFirstChild("DialogPrompt") or head:FindFirstChildOfClass("ProximityPrompt"))
-
-	if not (root and head and prompt) then
-		Hub.Log("ERROR", "CatQuest", "Cat Dummy or DialogPrompt not found (" .. tostring(mode) .. ").")
+	if not (char and root) then
+		Hub.Log("ERROR", "CatQuest", "No character for Cat Dummy interaction (" .. tostring(mode) .. ").")
 		return "ERROR"
 	end
 
-	Hub.Log("DETAILED", "CatQuest", "Interacting with Cat Dummy [" .. tostring(mode) .. "]...")
+	local catDummy = findCatDummy()
+	local head = catDummy and (catDummy:FindFirstChild("Head") or catDummy:FindFirstChild("HumanoidRootPart") or catDummy.PrimaryPart or catDummy:FindFirstChildWhichIsA("BasePart", true))
+	local prompt = catDummy and findCatPrompt(catDummy, head)
+	if not (catDummy and head and head:IsA("BasePart")) then
+		Hub.Log("ERROR", "CatQuest", "Cat Dummy/Head not found (" .. tostring(mode) .. ").")
+		return "ERROR"
+	end
+	if not prompt then
+		Hub.Log("ERROR", "CatQuest", "Cat Dummy ProximityPrompt not found (" .. tostring(mode) .. ").")
+		return "ERROR"
+	end
+
+	Hub.Log("DETAILED", "CatQuest", "Interacting with Cat Dummy [" .. tostring(mode) .. "] prompt=" .. tostring(prompt:GetFullName()))
 	closeCatDialog()
 	task.wait(0.2)
-	prompt.Enabled = true
-	prompt.RequiresLineOfSight = false
+
+	char = player.Character
+	root = char and char:FindFirstChild("HumanoidRootPart")
+	if not (char and root) then return "ERROR" end
 
 	camera.CameraType = Enum.CameraType.Scriptable
-	Hub.SafeTeleport(char, CFrame.new(COUNTER_STAND_POS, head.Position))
+	local destCF = CFrame.new(COUNTER_STAND_POS, Vector3.new(head.Position.X, COUNTER_STAND_POS.Y, head.Position.Z))
+	local moved = Hub.SafeTeleport(char, destCF)
+	if not moved then
+		Hub.Log("ERROR", "CatQuest", "Could not teleport to Cat Dummy counter.")
+		closeCatDialog()
+		return "ERROR"
+	end
 	camera.CFrame = CFrame.lookAt(COUNTER_STAND_POS + Vector3.new(0, 1.8, 0), head.Position)
-	task.wait(0.45)
+	task.wait(0.4)
 
-	prompt.Enabled = true
-	Hub.TriggerPrompt(prompt)
+	if not prompt.Parent then
+		catDummy = findCatDummy()
+		head = catDummy and (catDummy:FindFirstChild("Head") or catDummy.PrimaryPart)
+		prompt = catDummy and findCatPrompt(catDummy, head)
+	end
+	if not (prompt and prompt.Parent and prompt.Enabled) then
+		Hub.Log("BASIC", "CatQuest", "Cat Dummy prompt unavailable (" .. tostring(mode) .. ").")
+		closeCatDialog()
+		return "ERROR"
+	end
 
-	local newGui = playerGui:FindFirstChild("NewGuiV2")
-	local dialog = newGui and newGui:FindFirstChild("DialogFrame")
-	local pathHolder = dialog and dialog:FindFirstChild("PathHolder")
+	local abortFn = function()
+		return not (Hub.Alive and Hub.Lobby.AutoCatOn and Hub.IsCharacterAlive(player.Character))
+	end
+	local triggered = triggerCatPrompt(prompt, abortFn)
+	if not triggered then
+		Hub.Log("BASIC", "CatQuest", "Cat Dummy prompt trigger failed (" .. tostring(mode) .. ").")
+		closeCatDialog()
+		return "ERROR"
+	end
 
-	local t = 0
-	while Hub.Alive and Hub.Lobby.AutoCatOn and t < 3.5 do
-		if dialog and dialog.Visible and pathHolder then
-			for _, child in safeIpairs(pathHolder:GetChildren()) do
-				if child:IsA("TextButton") and child.Visible and child.Text ~= "" then
-					task.wait(0.35)
-					local txt = child.Text:lower()
-					if mode == "ACCEPT" and string.find(txt, "drink") then
-						clickGuiBtn(child)
-						task.wait(1.0)
-						closeCatDialog()
-						prompt.Enabled = true
-						Hub.Log("DETAILED", "CatQuest", "Accepted Cat Quest (" .. child.Text .. ").")
-						return "ACCEPTED"
-					else
-						clickGuiBtn(child)
-						task.wait(1.0)
-						closeCatDialog()
-						prompt.Enabled = true
-						Hub.Log("DETAILED", "CatQuest", "Selected dialog option: " .. child.Text)
-						return "DONE"
+	local deadline = os.clock() + 8.0
+	local sawDialog = false
+	local clickedCount = 0
+	local positiveClicks = 0
+	local clickCounts = {}
+	local lastTriggerRetry = os.clock()
+
+	while Hub.Alive and Hub.Lobby.AutoCatOn and os.clock() < deadline do
+		local charNow = player.Character
+		if not Hub.IsCharacterAlive(charNow) then break end
+		local dialog, buttons = findActiveCatDialog()
+		if dialog and #buttons > 0 then
+			sawDialog = true
+			local choice, score = chooseDialogButton(buttons, mode, clickCounts)
+			if not choice then
+				Hub.Log("DEBUG", "CatQuest", "Dialog visible but no safe option for " .. tostring(mode) .. " (" .. tostring(#buttons) .. " buttons).")
+				task.wait(0.25)
+			else
+				local label = choice.label or ""
+				local key = string.lower(label)
+				local prevCount = clickCounts[key] or 0
+				Hub.Log("DETAILED", "CatQuest", string.format("Clicking dialog option for %s (score=%s, label=%s, attempt=%d)", tostring(mode), tostring(score), label, prevCount + 1))
+				local useVirtual = prevCount >= 1
+				local clicked = clickGuiBtn(choice.button, useVirtual)
+				if not clicked then
+					Hub.Log("BASIC", "CatQuest", "Dialog click failed for option: " .. label)
+					task.wait(0.25)
+				else
+					clickCounts[key] = prevCount + 1
+					clickedCount += 1
+					if score > 0 then positiveClicks += 1 end
+					task.wait(0.55)
+					local stillDialog, stillButtons = findActiveCatDialog()
+					if positiveClicks > 0 and not stillDialog then
+						break
+					end
+					if stillDialog and #stillButtons > 0 and prevCount >= 2 then
+						Hub.Log("BASIC", "CatQuest", "Dialog option did not advance after repeated clicks: " .. label)
+						break
 					end
 				end
 			end
-			if mode == "TURNIN" and t > 1.8 then
-				task.wait(0.8)
-				closeCatDialog()
-				prompt.Enabled = true
-				Hub.Log("DETAILED", "CatQuest", "Completed Cat Quest turn-in.")
-				return "TURNED_IN"
+		else
+			if sawDialog and clickedCount > 0 then
+				break
 			end
+			if not sawDialog and (os.clock() - lastTriggerRetry) > 1.1 and not abortFn() then
+				lastTriggerRetry = os.clock()
+				if prompt and prompt.Parent and prompt.Enabled then
+					triggerCatPrompt(prompt, abortFn, true)
+				end
+			end
+			task.wait(0.1)
 		end
-		task.wait(0.1)
-		t += 0.1
 	end
 
+	-- Record live UI state before our own cleanup hides dialog frames.
+	local dialogStillOpen = findActiveCatDialog() ~= nil
 	closeCatDialog()
-	prompt.Enabled = true
-	Hub.Log("DEBUG", "CatQuest", "Cat Dummy dialog timed out (" .. tostring(mode) .. ").")
-	return "TIMEOUT"
+
+	local checkChar = player.Character
+	local checkRoot = checkChar and checkChar:FindFirstChild("HumanoidRootPart")
+	local pos = checkRoot and checkRoot.Position or COUNTER_STAND_POS
+
+	if mode == "ACCEPT" then
+		if positiveClicks > 0 and clickedCount > 0 then
+			local cats = {}
+			local waitDeadline = os.clock() + 3.0
+			repeat
+				task.wait(0.2)
+				cats = getActiveCats(pos, {}, {})
+			until #cats > 0 or os.clock() >= waitDeadline or not (Hub.Alive and Hub.Lobby.AutoCatOn)
+			if #cats > 0 then
+				Hub.Log("DETAILED", "CatQuest", "Accept interaction confirmed (" .. tostring(#cats) .. " active cats).")
+				return "ACCEPTED"
+			end
+			Hub.Log("BASIC", "CatQuest", "Accept clicked but no active cats confirmed (dialogStillOpen=" .. tostring(dialogStillOpen) .. ").")
+			return "TIMEOUT"
+		end
+		Hub.Log("BASIC", "CatQuest", "Accept interaction not confirmed (sawDialog=" .. tostring(sawDialog) .. ", clicks=" .. tostring(clickedCount) .. ", positive=" .. tostring(positiveClicks) .. ").")
+		return "TIMEOUT"
+	else
+		if positiveClicks > 0 and clickedCount > 0 then
+			-- Success is confirmed by the KittieSpawns leaving active state.
+			-- A follow-up reward dialog may remain open, so dialog closure alone
+			-- is neither required nor sufficient.
+			local cats = getActiveCats(pos, {}, {})
+			local waitDeadline = os.clock() + 2.5
+			while #cats > 0 and os.clock() < waitDeadline and Hub.Alive and Hub.Lobby.AutoCatOn do
+				task.wait(0.2)
+				cats = getActiveCats(pos, {}, {})
+			end
+			if #cats == 0 then
+				Hub.Log("DETAILED", "CatQuest", "Turn-in interaction confirmed (0 active cats remain; dialogStillOpen=" .. tostring(dialogStillOpen) .. ").")
+				return "TURNED_IN"
+			end
+			Hub.Log("BASIC", "CatQuest", "Turn-in not confirmed; " .. tostring(#cats) .. " active cats still remain (dialogStillOpen=" .. tostring(dialogStillOpen) .. ").")
+			return "TIMEOUT"
+		end
+		Hub.Log("BASIC", "CatQuest", "Turn-in interaction not confirmed (sawDialog=" .. tostring(sawDialog) .. ", clicks=" .. tostring(clickedCount) .. ", positive=" .. tostring(positiveClicks) .. ", dialogStillOpen=" .. tostring(dialogStillOpen) .. ").")
+		return "TIMEOUT"
+	end
 end
 
-local function getActiveCats(originPos, collectedSpots)
+function getActiveCats(originPos, excludedA, excludedB)
 	local folder = Workspace:FindFirstChild("KittieSpawns")
 	if not folder then return {} end
 	local cats = {}
-	for _, spot in safeIpairs(folder:GetChildren()) do
-		if not collectedSpots[spot] then
-			local prompt = spot:FindFirstChildWhichIsA("ProximityPrompt", true)
-			if prompt and prompt.Enabled and prompt.ActionText == "RETRIEVE" then
-				local part = (prompt.Parent and prompt.Parent:IsA("BasePart")) and prompt.Parent or spot
-				if part and part:IsA("BasePart") then
-					table.insert(cats, {
-						spot = spot,
-						part = part,
-						prompt = prompt,
-						dist = (part.Position - originPos).Magnitude,
-					})
+	local seenSpots = {}
+	for _, prompt in safeIpairs(folder:GetDescendants()) do
+		if prompt:IsA("ProximityPrompt") and prompt.Parent then
+			local action = string.lower(tostring(prompt.ActionText or ""))
+			if prompt.Enabled and (action == "retrieve" or string.find(action, "retriev", 1, true)) then
+				local spot = prompt
+				while spot and spot.Parent and spot.Parent ~= folder do
+					spot = spot.Parent
+				end
+				if spot and spot.Parent == folder and not seenSpots[spot]
+					and not (excludedA and excludedA[spot]) and not (excludedB and excludedB[spot]) then
+					local part = nil
+					if prompt.Parent and prompt.Parent:IsA("BasePart") then
+						part = prompt.Parent
+					else
+						part = spot:IsA("BasePart") and spot or spot:FindFirstChildWhichIsA("BasePart", true)
+					end
+					if part and part:IsA("BasePart") then
+						seenSpots[spot] = true
+						table.insert(cats, {
+							spot = spot,
+							part = part,
+							prompt = prompt,
+							dist = (part.Position - originPos).Magnitude,
+						})
+					end
 				end
 			end
 		end
@@ -3263,25 +4249,39 @@ local function getActiveCats(originPos, collectedSpots)
 	return cats
 end
 
+local pendingCatTurnIn = false
+
 local function runCatCycleLoop()
 	Hub.Log("BASIC", "CatQuest", "Cat Quest Cycle loop started.")
 	while Hub.Alive and Hub.Lobby.AutoCatOn do
 		local char = player.Character
 		local root = char and char:FindFirstChild("HumanoidRootPart")
-		if not root then task.wait(1) continue end
+		if not root then
+			task.wait(1)
+			continue
+		end
 
 		local collectedSpots = {}
-		local activeCats = getActiveCats(root.Position, collectedSpots)
+		local attemptedSpots = {}
+		local activeCats = getActiveCats(root.Position, collectedSpots, attemptedSpots)
 
-		if #activeCats == 0 then
-			local remaining = math.ceil(nextCatReadyTime - os.clock())
-			if remaining > 0 then
-				Hub.Log("BASIC", "CatQuest", string.format("On cooldown (%ds remaining). Waiting...", remaining))
-				while Hub.Alive and Hub.Lobby.AutoCatOn and os.clock() < nextCatReadyTime do
-					task.wait(1)
-				end
-				if not (Hub.Alive and Hub.Lobby.AutoCatOn) then break end
+		-- If some cats are still out in the map, resume retrieval before retrying turn-in.
+		if pendingCatTurnIn and #activeCats > 0 then
+			pendingCatTurnIn = false
+			Hub.Log("DEBUG", "CatQuest", string.format("%d active cats still remain; resuming retrieval before turn-in.", #activeCats))
+		end
+
+		local waitUntil = nextCatReadyTime
+		if pendingCatTurnIn then
+			waitUntil = math.min(waitUntil, os.clock() + 15)
+		end
+		if #activeCats == 0 and os.clock() < waitUntil then
+			local remaining = math.ceil(waitUntil - os.clock())
+			Hub.Log("BASIC", "CatQuest", string.format("On cooldown (%ds remaining). Waiting...", remaining))
+			while Hub.Alive and Hub.Lobby.AutoCatOn and os.clock() < waitUntil do
+				task.wait(math.min(1, math.max(0.05, waitUntil - os.clock())))
 			end
+			if not (Hub.Alive and Hub.Lobby.AutoCatOn) then break end
 		end
 
 		if Hub.LobbyLock ~= nil and Hub.LobbyLock ~= "CATS" then
@@ -3291,22 +4291,26 @@ local function runCatCycleLoop()
 		end
 
 		Hub.LobbyLock = "CATS"
-		lobbyStatusLbl.Text = string.format("Lobby Lock: CATS | Digs: %d", player:GetAttribute("Digs") or 0)
+		if lobbyStatusLbl and lobbyStatusLbl.Parent then
+			lobbyStatusLbl.Text = string.format("Lobby Lock: CATS | Digs: %d", player:GetAttribute("Digs") or 0)
+		end
 
 		local startCF = root.CFrame
 		local startCamCF = camera.CFrame
 
-		activeCats = getActiveCats(root.Position, collectedSpots)
-		if #activeCats == 0 then
-			interactWithCatDummy("ACCEPT")
+		activeCats = getActiveCats(root.Position, collectedSpots, attemptedSpots)
+		if #activeCats == 0 and not pendingCatTurnIn then
+			local acceptResult = interactWithCatDummy("ACCEPT")
 			task.wait(0.6)
-			activeCats = getActiveCats(root.Position, collectedSpots)
-
+			activeCats = getActiveCats(root.Position, collectedSpots, attemptedSpots)
 			if #activeCats == 0 then
+				pendingCatTurnIn = false
 				nextCatReadyTime = os.clock() + CAT_COOLDOWN_SEC
-				Hub.Log("BASIC", "CatQuest", "No active cats available; cooldown set to 605s.")
+				Hub.Log("BASIC", "CatQuest", "No active cats available after ACCEPT (" .. tostring(acceptResult) .. "); cooldown set to 605s.")
 				closeCatDialog()
-				if Hub.Alive and Hub.Lobby.AutoCatOn then
+				char = player.Character
+				root = char and char:FindFirstChild("HumanoidRootPart")
+				if Hub.Alive and Hub.Lobby.AutoCatOn and char and root then
 					task.wait(0.15)
 					Hub.SafeTeleport(char, startCF)
 					Hub.RestoreCamera(startCamCF)
@@ -3314,64 +4318,129 @@ local function runCatCycleLoop()
 				if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
 				continue
 			end
+			Hub.Log("DETAILED", "CatQuest", string.format("ACCEPT confirmed: %d active cats found.", #activeCats))
 		end
 
 		camera.CameraType = Enum.CameraType.Scriptable
 		local retrieved = 0
-		Hub.Log("DETAILED", "CatQuest", string.format("Retrieving cats (%d found)...", #activeCats))
+		if not pendingCatTurnIn then
+			Hub.Log("DETAILED", "CatQuest", string.format("Retrieving cats (%d found)...", #activeCats))
+			local attempts = 0
+			while Hub.Alive and Hub.Lobby.AutoCatOn and retrieved < 5 and attempts < 12 do
+				char = player.Character
+				root = char and char:FindFirstChild("HumanoidRootPart")
+				if not root then break end
 
-		while Hub.Alive and Hub.Lobby.AutoCatOn and retrieved < 5 do
-			char = player.Character
-			root = char and char:FindFirstChild("HumanoidRootPart")
-			if not root then break end
+				local cats = getActiveCats(root.Position, collectedSpots, attemptedSpots)
+				local target = table.remove(cats, 1)
+				if not target then break end
+				attempts += 1
+				attemptedSpots[target.spot] = true
 
-			local cats = getActiveCats(root.Position, collectedSpots)
-			local target = table.remove(cats, 1)
-			if not target then break end
+				local standPos = target.part.Position + Vector3.new(0, 3.5, 0)
+				local moved = Hub.SafeTeleport(char, CFrame.new(standPos))
+				if not moved then
+					Hub.Log("BASIC", "CatQuest", "Teleport to cat failed; skipping this attempt.")
+					task.wait(0.2)
+					continue
+				end
+				camera.CFrame = CFrame.lookAt(standPos + Vector3.new(0, 2, 0.05), target.part.Position)
+				task.wait(0.15)
 
-			local standPos = target.part.Position + Vector3.new(0, 3.5, 0)
-			Hub.SafeTeleport(char, CFrame.new(standPos))
-			camera.CFrame = CFrame.lookAt(standPos + Vector3.new(0, 2, 0.05), target.part.Position)
-			task.wait(0.15)
+				if not Hub.IsCharacterAlive(char) then break end
+				local triggered = triggerCatPrompt(target.prompt, function()
+					return not (Hub.Alive and Hub.Lobby.AutoCatOn and Hub.IsCharacterAlive(player.Character))
+				end)
+				if not triggered then
+					Hub.Log("BASIC", "CatQuest", "Cat retrieve prompt trigger failed for " .. tostring(target.spot.Name))
+					task.wait(0.25)
+					continue
+				end
 
-			if not Hub.IsCharacterAlive(char) then break end
-			Hub.TriggerPrompt(target.prompt, function()
-				return not (Hub.Alive and Hub.Lobby.AutoCatOn and Hub.IsCharacterAlive(char))
-			end)
+				task.wait(0.25)
+				if target.prompt.Parent and target.prompt.Enabled then
+					local fallbackAbort = function()
+						return not (Hub.Alive and Hub.Lobby.AutoCatOn and Hub.IsCharacterAlive(player.Character))
+					end
+					if triggerCatPrompt(target.prompt, fallbackAbort, true) then
+						Hub.Log("DEBUG", "CatQuest", "Retry retrieve prompt via fallback method: " .. tostring(target.spot.Name))
+					end
+				end
 
-			collectedSpots[target.spot] = true
-			retrieved += 1
-			Hub.Log("DETAILED", "CatQuest", string.format("Retrieved cat #%d (%s)", retrieved, tostring(target.spot.Name)))
-			task.wait(0.3)
+				local verified = false
+				local verifyDeadline = os.clock() + 2.5
+				while os.clock() < verifyDeadline and Hub.Alive and Hub.Lobby.AutoCatOn do
+					if not target.spot.Parent or not target.prompt.Parent or not target.prompt.Enabled then
+						verified = true
+						break
+					end
+					task.wait(0.1)
+				end
+
+				if verified then
+					collectedSpots[target.spot] = true
+					attemptedSpots[target.spot] = nil
+					retrieved += 1
+					Hub.Log("DETAILED", "CatQuest", string.format("Retrieved cat #%d (%s)", retrieved, tostring(target.spot.Name)))
+				else
+					Hub.Log("BASIC", "CatQuest", "Cat retrieve not confirmed for " .. tostring(target.spot.Name) .. " (prompt still active); not marking collected.")
+				end
+				task.wait(0.25)
+			end
+
+			if retrieved > 0 then
+				pendingCatTurnIn = true
+			end
 		end
 
-		if Hub.Alive and Hub.Lobby.AutoCatOn and retrieved > 0 then
-			interactWithCatDummy("TURNIN")
-			nextCatReadyTime = os.clock() + CAT_COOLDOWN_SEC
-			Hub.Log("BASIC", "CatQuest", string.format("Cycle complete (%d cats turned in). Cooldown: 605s.", retrieved))
-			task.wait(0.6)
+		if Hub.Alive and Hub.Lobby.AutoCatOn and pendingCatTurnIn then
+			local turninResult = interactWithCatDummy("TURNIN")
+			if turninResult == "TURNED_IN" then
+				pendingCatTurnIn = false
+				nextCatReadyTime = os.clock() + CAT_COOLDOWN_SEC
+				Hub.Log("BASIC", "CatQuest", string.format("Cycle complete (%d cats turned in). Cooldown: 605s.", retrieved))
+				task.wait(0.6)
+			else
+				nextCatReadyTime = os.clock() + 15
+				Hub.Log("BASIC", "CatQuest", "Turn-in not confirmed (" .. tostring(turninResult) .. "); retrying in 15s.")
+				task.wait(0.6)
+			end
 		end
 
 		closeCatDialog()
 		if Hub.Alive and Hub.Lobby.AutoCatOn then
 			task.wait(0.2)
-			Hub.SafeTeleport(char, startCF)
-			Hub.RestoreCamera(startCamCF)
+			char = player.Character
+			root = char and char:FindFirstChild("HumanoidRootPart")
+			if char and root then
+				Hub.SafeTeleport(char, startCF)
+				Hub.RestoreCamera(startCamCF)
+			else
+				Hub.RestoreCamera(nil)
+			end
 		end
 
 		if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
-		lobbyStatusLbl.Text = string.format("Lobby Lock: IDLE | Digs: %d", player:GetAttribute("Digs") or 0)
+		if lobbyStatusLbl and lobbyStatusLbl.Parent then
+			lobbyStatusLbl.Text = string.format("Lobby Lock: IDLE | Digs: %d", player:GetAttribute("Digs") or 0)
+		end
 	end
 
 	if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
-	restorePlayerUIState()
+	closeCatDialog()
+	if lobbyStatusLbl and lobbyStatusLbl.Parent then
+		lobbyStatusLbl.Text = string.format("Lobby Lock: IDLE | Digs: %d", player:GetAttribute("Digs") or 0)
+	end
 	Hub.Log("BASIC", "CatQuest", "Cat Quest Cycle loop stopped.")
 end
 
+table.insert(Hub.CleanupCallbacks, function()
+	pcall(closeCatDialog)
+end)
+
 function Hub.Lobby.ToggleAutoCat()
 	Hub.Lobby.AutoCatOn = not Hub.Lobby.AutoCatOn
-	btnAutoCat.Text = "[K] Cat Quest Cycle: " .. (Hub.Lobby.AutoCatOn and "ON" or "OFF")
-	btnAutoCat.BackgroundColor3 = Hub.Lobby.AutoCatOn and T.Success or T.BgCard
+	syncLobbyAutomationButtons()
 	Hub.Log("BASIC", "LOBBY", "Cat Quest Cycle: " .. (Hub.Lobby.AutoCatOn and "ON" or "OFF"))
 	if Hub.Lobby.AutoCatOn then
 		Hub.SafeSpawn("CatCycle", runCatCycleLoop)
@@ -3387,12 +4456,14 @@ btnSyncBoth.MouseButton1Click:Connect(function()
 	Hub.Log("DETAILED", "LOBBY", (targetState and "Starting" or "Stopping") .. " both Auto-Dig & Cat Quest.")
 	if Hub.Lobby.AutoDigOn ~= targetState then Hub.Lobby.ToggleAutoDig() end
 	if Hub.Lobby.AutoCatOn ~= targetState then Hub.Lobby.ToggleAutoCat() end
-	btnSyncBoth.Text = targetState and "STOP BOTH LOBBY AUTOMATIONS" or "START BOTH (NON-CLASHING TURN-TAKING)"
-	btnSyncBoth.BackgroundColor3 = targetState and T.Danger or T.AccentSoft
+	syncLobbyAutomationButtons()
 end)
+end
+
 -- ============================================================================
--- MASTER DEV HUB v2.0 (v10 FULL MERGE) | PART 4: PLAYERS, BOOST & GUIDE TABS
+-- MASTER DEV HUB v2.0 (v10.1 FIXED BUILD) | PART 4: PLAYERS, BOOST & GUIDE TABS
 -- ============================================================================
+do
 local playersScroll = Hub.TabScrolls.PLAYERS
 Hub.Players = {
 	ViewMode = "AUTO",   -- "AUTO", "COMPACT", "EXPANDED"
@@ -3802,7 +4873,16 @@ local function buildPlayerStatStrings(targetPlayer, char, hum, myRoot)
 	return table.concat({lineMoveVitals, lineBatMisc, effLine, lineFxBag, extraLine}, "\n"), #effects, anyEffMod
 end
 
-local function gatherSpectatePool()
+local function isSameSpectateTarget(a, b)
+	if not (a and b) then return false end
+	if a.kind ~= b.kind then return false end
+	if a.kind == "PLAYER" then
+		return a.player == b.player
+	end
+	return a.entity == b.entity
+end
+
+local function gatherSpectatePool(excludeTarget)
 	local pool = {}
 	local filter = Hub.Spectator.Filter or "ALL"
 
@@ -3810,14 +4890,17 @@ local function gatherSpectatePool()
 		for _, p in safeIpairs(Players:GetPlayers()) do
 			if p and p.Parent and p ~= player and p.Character then
 				local anchor = p.Character:FindFirstChild("Head") or p.Character:FindFirstChild("HumanoidRootPart") or p.Character.PrimaryPart
-				if anchor and anchor:IsA("BasePart") then
-					table.insert(pool, {
+				if anchor and anchor:IsA("BasePart") and anchor.Parent then
+					local entry = {
 						kind = "PLAYER",
 						player = p,
 						char = p.Character,
 						anchor = anchor,
 						label = p.Name,
-					})
+					}
+					if not isSameSpectateTarget(entry, excludeTarget) then
+						table.insert(pool, entry)
+					end
 				end
 			end
 		end
@@ -3829,14 +4912,17 @@ local function gatherSpectatePool()
 			for _, ent in safeIpairs(entFolder:GetChildren()) do
 				local anchor = ent:IsA("Model") and (ent:FindFirstChild("Head") or ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart or ent:FindFirstChildWhichIsA("BasePart"))
 					or (ent:IsA("BasePart") and ent or nil)
-				if anchor and anchor:IsA("BasePart") then
-					table.insert(pool, {
+				if anchor and anchor:IsA("BasePart") and anchor.Parent then
+					local entry = {
 						kind = "ENTITY",
 						entity = ent,
 						char = ent,
 						anchor = anchor,
 						label = ent.Name,
-					})
+					}
+					if not isSameSpectateTarget(entry, excludeTarget) then
+						table.insert(pool, entry)
+					end
 				end
 			end
 		end
@@ -3846,15 +4932,27 @@ local function gatherSpectatePool()
 end
 
 local function getTargetAnchor(targetPlayer)
-	if Hub.Spectator.Active and Hub.Spectator.Target then
-		local t = Hub.Spectator.Target
+	local currentTarget = Hub.Spectator.Active and Hub.Spectator.Target or nil
+	if currentTarget then
+		local t = currentTarget
+		if t.kind == "PLAYER" then
+			-- Prefer the player's current character so a respawned target never
+			-- leaves the camera tied to the previous character instance.
+			local pchar = t.player and t.player.Character
+			if pchar and pchar.Parent then
+				local anchor = pchar:FindFirstChild("Head") or pchar:FindFirstChild("HumanoidRootPart") or pchar.PrimaryPart
+				if anchor and anchor.Parent then
+					return pchar, anchor
+				end
+			end
+		end
 		if t.anchor and t.anchor.Parent then
 			return t.char, t.anchor
 		end
 	end
 	local char = targetPlayer and targetPlayer.Character
 	if not (char and char.Parent) then return nil, nil end
-	local anchor = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+	local anchor = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
 	return char, anchor
 end
 
@@ -3879,18 +4977,25 @@ local function recenterSpectateCamera()
 	end
 end
 
-local function applySpectatorIndex(step)
-	local pool = gatherSpectatePool()
+local function applySpectatorIndex(step, excludeTarget)
+	local pool = gatherSpectatePool(excludeTarget)
 	if #pool == 0 then
 		Hub.Log("DETAILED", "SPECTATE", "No targets found for filter: " .. tostring(Hub.Spectator.Filter))
-		return
+		return false
 	end
-	if step then
+	if excludeTarget then
+		-- The excluded target's former slot is now occupied by the next candidate.
+		Hub.Spectator.Index = ((Hub.Spectator.Index - 1) % #pool) + 1
+	elseif step then
 		Hub.Spectator.Index = ((Hub.Spectator.Index - 1 + step) % #pool) + 1
 	else
 		Hub.Spectator.Index = math.clamp(Hub.Spectator.Index, 1, #pool)
 	end
 	local chosen = pool[Hub.Spectator.Index]
+	if not (chosen and chosen.anchor and chosen.anchor.Parent) then
+		Hub.Log("DEBUG", "SPECTATE", "Selected spectate target is no longer valid; skipping.")
+		return false
+	end
 	Hub.Spectator.Active = true
 	Hub.Spectator.Target = chosen
 	spectatorTarget = (chosen.kind == "PLAYER") and chosen.player or nil
@@ -3900,6 +5005,7 @@ local function applySpectatorIndex(step)
 	btnSpecToggle.BackgroundColor3 = T.Success
 	recenterSpectateCamera()
 	Hub.Log("DETAILED", "SPECTATE", string.format("Spectating [%s] %s (%d/%d)", chosen.kind, chosen.label, Hub.Spectator.Index, #pool))
+	return true
 end
 
 local function stopSpectatorMode()
@@ -4169,6 +5275,23 @@ table.insert(Hub.CleanupCallbacks, function()
 end)
 
 Hub.AddConn(RunService.RenderStepped:Connect(function(dt)
+	-- Hub.RestoreCamera may have turned off spectator mode externally (e.g. by
+	-- Auto-Dig/Auto-Cat/Item Collector). Clear the stale player target and UI state.
+	if spectatorTarget and not (Hub.Spectator.Active and Hub.Spectator.Target) then
+		spectatorTarget = nil
+		lastSpectatedChar = nil
+		specCamPos = nil
+		isRightDragging = false
+		btnSpecToggle.Text = "SPEC: OFF"
+		btnSpecToggle.BackgroundColor3 = T.BgCard
+		for _, otherRow in pairs(playerRows) do
+			if otherRow and otherRow.specBtn then
+				otherRow.specBtn.Text = "SPECTATE"
+				otherRow.specBtn.BackgroundColor3 = T.BgHeader
+			end
+		end
+	end
+
 	local activeSpec = spectatorTarget or (Hub.Spectator.Active and Hub.Spectator.Target)
 	if not activeSpec then
 		lastSpectatedChar = nil
@@ -4178,8 +5301,14 @@ Hub.AddConn(RunService.RenderStepped:Connect(function(dt)
 
 	local char, anchor = getTargetAnchor(spectatorTarget)
 	if not anchor or not anchor.Parent then
-		if Hub.Spectator.Active and Hub.Spectator.Target and Hub.Spectator.Target.kind == "ENTITY" then
-			applySpectatorIndex(1)
+		if Hub.Spectator.Active and Hub.Spectator.Target then
+			local lostTarget = Hub.Spectator.Target
+			if applySpectatorIndex(nil, lostTarget) then
+				Hub.Log("DETAILED", "SPECTATE", "Spectated target lost; auto-advancing to next candidate.")
+			else
+				Hub.Log("DETAILED", "SPECTATE", "Spectated target lost and no other candidates remain; stopping spectator mode.")
+				stopSpectatorMode()
+			end
 		end
 		return
 	end
@@ -4225,10 +5354,12 @@ Hub.AddConn(RunService.RenderStepped:Connect(function(dt)
 		camera.CFrame = CFrame.new(specCamPos) * rotCF
 	end
 end))
+end
 
 -- ============================================================================
 -- BOOST TAB: BOOSTERS, FX & AUTOMATIC TRANCE/ASHEN/LURE MOVEMENT LOCK
 -- ============================================================================
+do
 local boostScroll = Hub.TabScrolls.BOOST
 Hub.Boost = {
 	SpeedOn = false,
@@ -4363,6 +5494,7 @@ table.insert(Hub.ResetCallbacks, function()
 	Hub.Boost.InfBatOn = false
 	Hub.Boost.ZeroFearOn = false
 	Hub.Boost.ClearVisOn = false
+	Hub.Boost.EscGuardOn = true
 	restoreBoostDefaults()
 	syncBoostButtons()
 end)
@@ -4372,18 +5504,21 @@ local fxTick = 0
 Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	if not Hub.Alive then return end
 
-	-- Automatic Trance / Ashen / Lure movement lock while debuff is active
+	-- Automatic Trance / Ashen / Lure movement lock while debuff is active.
+	-- Reason ownership: BOOST owns only "Debuff"; collector owns "SafeHold".
 	if Hub.Config.DebuffMoveLock then
 		local pullActive = Hub.HasActivePullDebuff()
-		if pullActive and not Hub.Runtime.ActiveDebuffLock then
-			Hub.SetDebuffLock(true)
-			Hub.Log("DETAILED", "DEBUFF", "Pull debuff (Trance/Ashen/Lure) detected—locked movement.")
-		elseif not pullActive and Hub.Runtime.ActiveDebuffLock and not (Hub.Items and Hub.Items.Collecting) then
-			Hub.SetDebuffLock(false)
-			Hub.Log("DETAILED", "DEBUFF", "Pull debuff cleared—restored movement.")
+		if pullActive then
+			if not Hub.Runtime.LockReasons.Debuff then
+				Hub.SetDebuffLock(true, "Debuff")
+				Hub.Log("DETAILED", "DEBUFF", "Pull debuff (Trance/Ashen/Lure) detected—locked movement.")
+			end
+		elseif Hub.Runtime.LockReasons.Debuff then
+			Hub.SetDebuffLock(false, "Debuff")
+			Hub.Log("DETAILED", "DEBUFF", "Pull debuff cleared—released DEBUFF lock.")
 		end
-	elseif Hub.Runtime.ActiveDebuffLock and not (Hub.Items and Hub.Items.Collecting) then
-		Hub.SetDebuffLock(false)
+	elseif Hub.Runtime.LockReasons.Debuff then
+		Hub.SetDebuffLock(false, "Debuff")
 	end
 
 	if Hub.Boost.SpeedOn and not Hub.Runtime.ActiveDebuffLock then
@@ -4440,10 +5575,12 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	fxTitle.Text = string.format("ACTIVE STATUS EFFECTS (%d)", #lines)
 	fxBody.Text = (#lines > 0) and table.concat(lines, "\n") or "None active"
 end))
+end
 
 -- ============================================================================
 -- GUIDE TAB: THEMES & CUSTOMIZABLE KEYBINDS
 -- ============================================================================
+do
 local guideScroll = Hub.TabScrolls.GUIDE
 
 local themeCard = Instance.new("Frame", guideScroll)
@@ -4613,6 +5750,18 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		return
 	end
 
+	if input.KeyCode == Enum.KeyCode.Escape and Hub.Boost and Hub.Boost.EscGuardOn then
+		task.defer(function()
+			if not Hub.Alive or not (Hub.Boost and Hub.Boost.EscGuardOn) then return end
+			local newGui = playerGui:FindFirstChild("NewGuiV2")
+			local inv = newGui and newGui:FindFirstChild("InventoryFrame", true)
+			if inv and inv:IsA("GuiObject") then
+				pcall(function() inv.Visible = false end)
+			end
+		end)
+		return
+	end
+
 	if gameProcessed or UserInputService:GetFocusedTextBox() then return end
 
 	local kc = input.KeyCode
@@ -4647,4 +5796,5 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	end
 end))
 
-Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 (v10 Full Merge) initialized successfully.")
+Hub.Log("BASIC", "SYSTEM", "Master Dev Hub v2.0 (v10.1 Fixed) initialized successfully.")
+end
