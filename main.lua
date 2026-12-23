@@ -3781,17 +3781,12 @@ local function isUnderMasterHubGui(obj)
 end
 
 local function restorePlayerUIState()
+	-- Re-enable the default backpack support only. Never force NewGuiV2.InventoryFrame
+	-- visible here: that panel is the Q-key unlocked-items window and must only open
+	-- from the player's Q key or backpack icon, never from Cat Quest cleanup.
 	pcall(function()
 		StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, true)
 	end)
-	local newGui = playerGui:FindFirstChild("NewGuiV2")
-	if newGui then
-		for _, desc in safeIpairs(newGui:GetDescendants()) do
-			if desc:IsA("GuiObject") and string.lower(tostring(desc.Name or "")) == "inventoryframe" then
-				pcall(function() desc.Visible = true end)
-			end
-		end
-	end
 end
 
 local function hideCatDialogs()
