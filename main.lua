@@ -1127,6 +1127,228 @@ function Hub.RenderCompactList(container, entries, emptyText, rowHeight, makeRow
 	end
 end
 
+-- Returns true only when obj and every ancestor up to playerGui are visible/enabled.
+local function isGuiVisibleInTree(obj)
+	if not (obj and obj.Parent) then return false end
+	local cur = obj
+	while cur and cur ~= playerGui do
+		if cur:IsA("GuiObject") and cur.Visible == false then return false end
+		if cur:IsA("LayerCollector") and cur.Enabled == false then return false end
+		cur = cur.Parent
+	end
+	return cur == playerGui
+end
+
+-- Replaces the tiny native scrollbar with a thicker, high-contrast custom thumb
+-- and a controlled mouse-wheel step so the debug console and tabs are easy to use.
+local function attachSmoothScroll(scroll, wheelStep, onUserScroll)
+	wheelStep = wheelStep or 46
+	local fullSize = scroll.Size
+	-- Reserve a 14px gutter inside the scrolling viewport for the custom bar so
+	-- rows never render underneath the thumb.
+	scroll.Size = UDim2.new(fullSize.X.Scale, fullSize.X.Offset - 14, fullSize.Y.Scale, fullSize.Y.Offset)
+	scroll.ScrollingEnabled = false
+	scroll.ScrollBarThickness = 0
+	scroll.ClipsDescendants = true
+
+	local host = Instance.new("Frame", scroll.Parent)
+	host.Name = "SmoothBarHost"
+	host.Size = fullSize
+	host.Position = scroll.Position
+	host.BackgroundTransparency = 1
+	host.Active = false
+	host.ZIndex = 30
+
+	local track = Instance.new("Frame", host)
+	track.Name = "Track"
+	track.AnchorPoint = Vector2.new(1, 0)
+	track.Position = UDim2.new(1, -3, 0, 4)
+	track.Size = UDim2.new(0, 10, 1, -8)
+	track.BackgroundColor3 = T.BgInput
+	track.BackgroundTransparency = 0.25
+	track.BorderSizePixel = 0
+	track.ZIndex = 31
+	local trackCorner = Instance.new("UICorner", track)
+	trackCorner.CornerRadius = UDim.new(1, 0)
+	trackFrame(track, "BgInput")
+
+	local thumb = Instance.new("Frame", track)
+	thumb.Name = "Thumb"
+	thumb.AnchorPoint = Vector2.new(0.5, 0)
+	thumb.Position = UDim2.new(0.5, 0, 0, 0)
+	thumb.Size = UDim2.new(1, 0, 0, 28)
+	thumb.BackgroundColor3 = T.Accent
+	thumb.BackgroundTransparency = 0.05
+	thumb.BorderSizePixel = 0
+	thumb.ZIndex = 32
+	thumb.Active = true
+	local thumbCorner = Instance.new("UICorner", thumb)
+	thumbCorner.CornerRadius = UDim.new(1, 0)
+	trackFrame(thumb, "Accent")
+
+	local function getMetrics()
+		local windowY = scroll.AbsoluteWindowSize.Y
+		local canvasY = scroll.AbsoluteCanvasSize.Y
+		if windowY <= 0 then windowY = scroll.AbsoluteSize.Y end
+		if canvasY < windowY then canvasY = windowY end
+		local trackY = track.AbsoluteSize.Y
+		local maxScroll = math.max(0, canvasY - windowY)
+		local ratio = (canvasY > 0) and (windowY / canvasY) or 1
+		local thumbY = math.clamp(trackY * ratio, 26, math.max(26, trackY))
+		return windowY, canvasY, trackY, maxScroll, thumbY
+	end
+
+	local function updateThumb()
+		if not (host.Parent and track.Parent and thumb.Parent) then return end
+		local _, _, trackY, maxScroll, thumbY = getMetrics()
+		local span = math.max(1, trackY - thumbY)
+		local rel = (maxScroll > 0) and math.clamp(scroll.CanvasPosition.Y / maxScroll, 0, 1) or 0
+		thumb.Size = UDim2.new(1, 0, 0, thumbY)
+		thumb.Position = UDim2.new(0.5, 0, 0, math.floor(rel * span + 0.5))
+		thumb.Visible = maxScroll > 0.5
+		track.BackgroundTransparency = (maxScroll > 0.5) and 0.25 or 1
+	end
+
+	local function setCanvasY(y)
+		local _, _, _, maxScroll = getMetrics()
+		local clamped = math.clamp(y, 0, maxScroll)
+		if math.abs(scroll.CanvasPosition.Y - clamped) > 0.01 then
+			scroll.CanvasPosition = Vector2.new(0, clamped)
+		end
+		updateThumb()
+	end
+
+	local function userScrolled()
+		if onUserScroll then pcall(onUserScroll) end
+	end
+
+	local dragging = false
+	local dragStartMouseY = 0
+	local dragStartCanvasY = 0
+
+	thumb.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStartMouseY = input.Position.Y
+			dragStartCanvasY = scroll.CanvasPosition.Y
+			userScrolled()
+		end
+	end)
+
+	Hub.AddConn(UserInputService.InputChanged:Connect(function(input)
+		local itype = input.UserInputType
+		if itype == Enum.UserInputType.MouseWheel then
+			if not isGuiVisibleInTree(scroll) then return end
+			local mp = UserInputService:GetMouseLocation()
+			local ap, asz = scroll.AbsolutePosition, scroll.AbsoluteSize
+			if mp.X >= ap.X and mp.X <= ap.X + asz.X and mp.Y >= ap.Y and mp.Y <= ap.Y + asz.Y then
+				setCanvasY(scroll.CanvasPosition.Y - input.Position.Z * wheelStep)
+				userScrolled()
+			end
+		elseif dragging and (itype == Enum.UserInputType.MouseMovement or itype == Enum.UserInputType.Touch) then
+			if not isGuiVisibleInTree(scroll) then return end
+			local _, _, trackY, maxScroll, thumbY = getMetrics()
+			local span = math.max(1, trackY - thumbY)
+			local delta = input.Position.Y - dragStartMouseY
+			setCanvasY(dragStartCanvasY + (delta / span) * maxScroll)
+		end
+	end))
+
+	Hub.AddConn(UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end))
+
+	local function refreshThumb()
+		updateThumb()
+		task.defer(updateThumb)
+	end
+	scroll:GetPropertyChangedSignal("CanvasPosition"):Connect(refreshThumb)
+	scroll:GetPropertyChangedSignal("CanvasSize"):Connect(refreshThumb)
+	scroll:GetPropertyChangedSignal("AbsoluteSize"):Connect(refreshThumb)
+	scroll:GetPropertyChangedSignal("AbsoluteCanvasSize"):Connect(refreshThumb)
+	scroll:GetPropertyChangedSignal("AbsoluteWindowSize"):Connect(refreshThumb)
+
+	task.defer(updateThumb)
+	return {
+		Update = updateThumb,
+		Reset = function() task.defer(updateThumb) end,
+		Host = host,
+		Track = track,
+		Thumb = thumb,
+	}
+end
+
+-- Adds a bottom-right drag grip so any panel can be resized without touching layout code.
+local function attachResizeGrip(win, minW, minH, onResize)
+	minW = minW or 360
+	minH = minH or 260
+	local grip = Instance.new("TextButton", win)
+	grip.Name = "ResizeGrip"
+	grip.AnchorPoint = Vector2.new(1, 1)
+	grip.Position = UDim2.new(1, -4, 1, -4)
+	grip.Size = UDim2.new(0, 22, 0, 22)
+	grip.BackgroundColor3 = T.BgHeader
+	grip.BackgroundTransparency = 0.25
+	grip.AutoButtonColor = false
+	grip.Text = "◢"
+	grip.TextColor3 = T.TextSub
+	grip.Font = Enum.Font.GothamBold
+	grip.TextSize = 11
+	grip.TextXAlignment = Enum.TextXAlignment.Right
+	grip.TextYAlignment = Enum.TextYAlignment.Bottom
+	grip.ZIndex = 60
+	grip.Active = true
+	Hub.StyleCard(grip, 5, T.Border)
+	trackFrame(grip, "BgHeader")
+	trackLabel(grip, "TextSub")
+
+	local resizing = false
+	local dead = false
+	local startPos = Vector2.new()
+	local startSize = Vector2.new()
+	win.Destroying:Connect(function() dead = true; resizing = false end)
+
+	local wasDraggable = win.Draggable
+	grip.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			resizing = true
+			startPos = input.Position
+			startSize = win.AbsoluteSize
+			wasDraggable = win.Draggable
+			win.Draggable = false
+		end
+	end)
+
+	Hub.AddConn(UserInputService.InputChanged:Connect(function(input)
+		if dead or not resizing then return end
+		if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		if not win.Parent then resizing = false return end
+		local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+		local maxW = math.max(minW, viewport.X - 16)
+		local maxH = math.max(minH, viewport.Y - 16)
+		local newW = math.clamp(startSize.X + (input.Position.X - startPos.X), minW, maxW)
+		local newH = math.clamp(startSize.Y + (input.Position.Y - startPos.Y), minH, maxH)
+		win.Size = UDim2.new(0, math.floor(newW + 0.5), 0, math.floor(newH + 0.5))
+		if onResize then pcall(onResize, newW, newH) end
+	end))
+
+	Hub.AddConn(UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			if resizing then
+				resizing = false
+				if not dead and win.Parent then
+					win.Draggable = wasDraggable
+					if onResize then pcall(onResize, win.AbsoluteSize.X, win.AbsoluteSize.Y) end
+				end
+			end
+		end
+	end))
+
+	return grip
+end
+
 Hub.ThemePresets = {
 	LowGlareDark = {
 		BgMain = Color3.fromRGB(19, 21, 27),
@@ -1301,18 +1523,18 @@ end
 
 main = Instance.new("Frame", gui)
 main.Name = "MainWindow"
-main.Size = UDim2.new(0, 490, 0, 430)
-main.Position = UDim2.new(0.5, -245, 0.5, -215)
+main.Size = UDim2.new(0, 540, 0, 470)
+main.Position = UDim2.new(0.5, -270, 0.5, -235)
 main.BackgroundColor3 = T.BgMain
 main.Active = true
 main.Draggable = true
-Hub.StyleCard(main, 10, T.Border, "BgMain")
+Hub.StyleCard(main, 12, T.Border, "BgMain")
 Hub.MainWindow = main
 
 local header = Instance.new("Frame", main)
-header.Size = UDim2.new(1, 0, 0, 36)
+header.Size = UDim2.new(1, 0, 0, 40)
 header.BackgroundColor3 = T.BgHeader
-Hub.StyleCard(header, 10, T.Border, "BgHeader")
+Hub.StyleCard(header, 12, T.Border, "BgHeader")
 
 local titleLbl = Instance.new("TextLabel", header)
 titleLbl.Size = UDim2.new(1, -210, 1, 0)
@@ -1339,7 +1561,7 @@ btnShutdown.MouseButton1Click:Connect(function() Hub.Shutdown() end)
 
 local tabBar = Instance.new("Frame", main)
 tabBar.Size = UDim2.new(1, -20, 0, 28)
-tabBar.Position = UDim2.new(0, 10, 0, 42)
+tabBar.Position = UDim2.new(0, 10, 0, 46)
 tabBar.BackgroundTransparency = 1
 
 local tabLayout = Instance.new("UIListLayout", tabBar)
@@ -1347,8 +1569,8 @@ tabLayout.FillDirection = Enum.FillDirection.Horizontal
 tabLayout.Padding = UDim.new(0, 4)
 
 local dockedHost = Instance.new("Frame", main)
-dockedHost.Size = UDim2.new(1, -20, 0, 224)
-dockedHost.Position = UDim2.new(0, 10, 0, 76)
+dockedHost.Size = UDim2.new(1, -20, 1, -232)
+dockedHost.Position = UDim2.new(0, 10, 0, 80)
 dockedHost.BackgroundColor3 = T.BgHeader
 Hub.StyleCard(dockedHost, 8, T.Border, "BgHeader")
 
@@ -1408,9 +1630,8 @@ function Hub.CreateTab(tabName, displayLabel)
 	scroll.Position = UDim2.new(0, 8, 0, 32)
 	scroll.BackgroundTransparency = 1
 	scroll.BorderSizePixel = 0
-	scroll.ScrollBarThickness = 4
-	scroll.ScrollBarImageColor3 = T.Accent
 	scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	local scrollCtl = attachSmoothScroll(scroll, 46)
 
 	local list = Instance.new("UIListLayout", scroll)
 	list.Padding = UDim.new(0, 6)
@@ -1419,6 +1640,7 @@ function Hub.CreateTab(tabName, displayLabel)
 	local tabData = {
 		Container = container,
 		Scroll = scroll,
+		ScrollCtl = scrollCtl,
 		IsPoppedOut = false,
 		FloatWin = nil,
 	}
@@ -1432,16 +1654,20 @@ function Hub.CreateTab(tabName, displayLabel)
 
 			local floatWin = Instance.new("Frame", gui)
 			floatWin.Name = "Float_" .. tabName
-			floatWin.Size = UDim2.new(0, 340, 0, 260)
-			floatWin.Position = UDim2.new(0.5, 255, 0.5, -130)
+			floatWin.Size = UDim2.new(0, 380, 0, 300)
+			floatWin.Position = UDim2.new(0.5, 270, 0.5, -150)
 			floatWin.BackgroundColor3 = T.BgMain
 			floatWin.Active = true
 			floatWin.Draggable = true
-			Hub.StyleCard(floatWin, 9, T.Accent, "BgMain")
+			Hub.StyleCard(floatWin, 10, T.Accent, "BgMain")
+			attachResizeGrip(floatWin, 320, 220, function()
+				if tabData.ScrollCtl then tabData.ScrollCtl.Update() end
+			end)
 
 			container.Parent = floatWin
 			container.Visible = true
 			tabData.FloatWin = floatWin
+			scrollCtl.Update()
 			Hub.Log("DETAILED", "UI", displayLabel .. " tab popped out to floating window.")
 		else
 			tabData.IsPoppedOut = false
@@ -1454,6 +1680,7 @@ function Hub.CreateTab(tabName, displayLabel)
 				tabData.FloatWin:Destroy()
 				tabData.FloatWin = nil
 			end
+			scrollCtl.Update()
 			Hub.Log("DETAILED", "UI", displayLabel .. " tab docked back into main window.")
 		end
 	end)
@@ -1476,8 +1703,8 @@ Hub.TabScrolls = {
 Hub.SelectTab("ROUND")
 
 local consoleDock = Instance.new("Frame", main)
-consoleDock.Size = UDim2.new(1, -20, 0, 118)
-consoleDock.Position = UDim2.new(0, 10, 0, 306)
+consoleDock.Size = UDim2.new(1, -20, 0, 120)
+consoleDock.Position = UDim2.new(0, 10, 1, -146)
 consoleDock.BackgroundColor3 = T.BgConsole
 Hub.StyleCard(consoleDock, 8, T.Border, "BgConsole")
 
@@ -1525,48 +1752,105 @@ cScroll.Size = UDim2.new(1, -12, 1, -30)
 cScroll.Position = UDim2.new(0, 6, 0, 27)
 cScroll.BackgroundTransparency = 1
 cScroll.BorderSizePixel = 0
-cScroll.ScrollBarThickness = 4
-cScroll.ScrollBarImageColor3 = T.Border
 cScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
 
 local cList = Instance.new("UIListLayout", cScroll)
 cList.Padding = UDim.new(0, 2)
 
+local consoleCtl = attachSmoothScroll(cScroll, 48, function()
+	if Hub.AutoScroll then
+		Hub.AutoScroll = false
+		btnAutoScroll.Text = "SCROLL: OFF"
+		btnAutoScroll.BackgroundColor3 = T.BgCard
+	end
+end)
+
+-- Incremental console rows: avoids destroying and recreating up to 150 TextLabels
+-- on every single log call, which was causing noticeable frame-time spikes.
+local MAX_CONSOLE_ROWS = 90
+local consoleRows = {}
+local consoleOrder = 0
+
+local function consoleRowColor(level)
+	return (level == "ERROR") and Color3.fromRGB(255, 110, 115)
+		or (level == "BASIC") and Color3.fromRGB(130, 235, 175)
+		or (level == "DEBUG") and T.TextMuted
+		or T.TextSub
+end
+
+local function makeConsoleRow(level, text)
+	local l = Instance.new("TextLabel", cScroll)
+	l.Name = "LogRow"
+	l.Size = UDim2.new(1, -18, 0, 14)
+	l.AutomaticSize = Enum.AutomaticSize.Y
+	l.BackgroundTransparency = 1
+	l.Font = Enum.Font.Code
+	l.TextSize = 10
+	l.TextWrapped = true
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.Text = text
+	l.TextColor3 = consoleRowColor(level)
+	consoleOrder += 1
+	l.LayoutOrder = consoleOrder
+	return l
+end
+
+local pendingConsoleScroll = false
+local function scrollConsoleToBottom()
+	if not Hub.AutoScroll then return end
+	cScroll.CanvasPosition = Vector2.new(0, 99999)
+	if pendingConsoleScroll then return end
+	pendingConsoleScroll = true
+	task.defer(function()
+		pendingConsoleScroll = false
+		if Hub.AutoScroll and cScroll.Parent then
+			cScroll.CanvasPosition = Vector2.new(0, 99999)
+		end
+	end)
+end
+
+local function trimConsoleRows()
+	while #consoleRows > MAX_CONSOLE_ROWS do
+		local old = table.remove(consoleRows, 1)
+		if old then old:Destroy() end
+	end
+end
+
 local function rebuildConsoleLines()
 	for _, ch in safeIpairs(cScroll:GetChildren()) do
 		if ch:IsA("TextLabel") then ch:Destroy() end
 	end
+	table.clear(consoleRows)
+	consoleOrder = 0
 	local currentRank = LEVEL_RANK[Hub.Verbosity] or 2
-	for _, entry in safeIpairs(Hub.LogHistory) do
-		if (LEVEL_RANK[entry.level] or 2) <= currentRank then
-			local l = Instance.new("TextLabel", cScroll)
-			l.Size = UDim2.new(1, -6, 0, 14)
-			l.AutomaticSize = Enum.AutomaticSize.Y
-			l.BackgroundTransparency = 1
-			l.Font = Enum.Font.Code
-			l.TextSize = 10
-			l.TextWrapped = true
-			l.TextXAlignment = Enum.TextXAlignment.Left
-			l.Text = entry.text
-			l.TextColor3 = (entry.level == "ERROR") and Color3.fromRGB(255, 110, 115)
-				or (entry.level == "BASIC") and Color3.fromRGB(130, 235, 175)
-				or (entry.level == "DEBUG") and T.TextMuted
-				or T.TextSub
+	for idx = 1, #Hub.LogHistory do
+		local entry = Hub.LogHistory[idx]
+		if entry and (LEVEL_RANK[entry.level] or 2) <= currentRank then
+			table.insert(consoleRows, makeConsoleRow(entry.level, entry.text))
 		end
 	end
-	if Hub.AutoScroll then
-		cScroll.CanvasPosition = Vector2.new(0, 99999)
-	end
+	trimConsoleRows()
+	consoleCtl.Update()
+	scrollConsoleToBottom()
 end
 
-Hub.OnLogAdded = rebuildConsoleLines
+local function appendConsoleLine(level, text)
+	local currentRank = LEVEL_RANK[Hub.Verbosity] or 2
+	if (LEVEL_RANK[level] or 2) > currentRank then return end
+	table.insert(consoleRows, makeConsoleRow(level, text))
+	trimConsoleRows()
+	consoleCtl.Update()
+	scrollConsoleToBottom()
+end
+
+Hub.OnLogAdded = appendConsoleLine
 
 btnAutoScroll.MouseButton1Click:Connect(function()
 	Hub.AutoScroll = not Hub.AutoScroll
 	btnAutoScroll.Text = "SCROLL: " .. (Hub.AutoScroll and "ON" or "OFF")
 	btnAutoScroll.BackgroundColor3 = Hub.AutoScroll and T.AccentSoft or T.BgCard
 	if Hub.AutoScroll then
-		cScroll.CanvasPosition = Vector2.new(0, 99999)
+		scrollConsoleToBottom()
 	end
 end)
 
@@ -1594,14 +1878,19 @@ btnPopConsole.MouseButton1Click:Connect(function()
 
 		consoleFloat = Instance.new("Frame", gui)
 		consoleFloat.Name = "FloatConsole"
-		consoleFloat.Size = UDim2.new(0, 440, 0, 220)
-		consoleFloat.Position = UDim2.new(0.5, -220, 1, -240)
+		consoleFloat.Size = UDim2.new(0, 470, 0, 280)
+		consoleFloat.Position = UDim2.new(0.5, -235, 1, -300)
 		consoleFloat.BackgroundColor3 = T.BgConsole
 		consoleFloat.Active = true
 		consoleFloat.Draggable = true
-		Hub.StyleCard(consoleFloat, 9, T.Accent, "BgConsole")
+		Hub.StyleCard(consoleFloat, 10, T.Accent, "BgConsole")
+		attachResizeGrip(consoleFloat, 340, 190, function()
+			consoleCtl.Update()
+		end)
 
 		consoleInner.Parent = consoleFloat
+		consoleCtl.Update()
+		scrollConsoleToBottom()
 	else
 		isConsolePopped = false
 		btnPopConsole.Text = "POP OUT"
@@ -1612,7 +1901,14 @@ btnPopConsole.MouseButton1Click:Connect(function()
 			consoleFloat:Destroy()
 			consoleFloat = nil
 		end
+		consoleCtl.Update()
+		scrollConsoleToBottom()
 	end
+end)
+
+rebuildConsoleLines()
+attachResizeGrip(main, 440, 380, function()
+	consoleCtl.Update()
 end)
 end
 
@@ -1691,7 +1987,8 @@ radarList.Size = UDim2.new(1, -10, 1, -24)
 radarList.Position = UDim2.new(0, 5, 0, 22)
 radarList.BackgroundTransparency = 1
 radarList.BorderSizePixel = 0
-radarList.ScrollBarThickness = 3
+radarList.ScrollBarThickness = 8
+radarList.ScrollBarImageColor3 = T.Accent
 radarList.AutomaticCanvasSize = Enum.AutomaticSize.Y
 Instance.new("UIListLayout", radarList).Padding = UDim.new(0, 3)
 
@@ -3293,21 +3590,26 @@ local detectedCeiling = nil -- highest filled layer seen during current pit pass
 local calibrationDone = false
 local isRecentlyDigging = false
 local sessionLoot = {}
+local recentPlayerLoot = {}
+local pendingBroadcastLoot = {}
 local lastKnownMoney = player:GetAttribute("Money") or 0
 
 local function recordDigLoot(rawName, amount)
 	if not (Hub.Lobby.AutoDigOn or isRecentlyDigging) then return end
 	local clean = stripRichText(tostring(rawName))
 	if clean == "" then return end
-	amount = amount or 1
+	amount = math.max(1, math.floor(tonumber(amount) or 1))
 	sessionLoot[clean] = (sessionLoot[clean] or 0) + amount
 	Hub.Log("DETAILED", "AutoDig", string.format("Loot: +%d %s", amount, clean))
 end
 
 local function printDigSummary()
+	local names = {}
+	for name in pairs(sessionLoot) do table.insert(names, name) end
+	table.sort(names, function(a, b) return string.lower(a) < string.lower(b) end)
 	local parts = {}
-	for name, total in pairs(sessionLoot) do
-		table.insert(parts, string.format("%s (x%d)", name, total))
+	for _, name in ipairs(names) do
+		table.insert(parts, string.format("%s (x%d)", name, math.floor(tonumber(sessionLoot[name]) or 0)))
 	end
 	if #parts > 0 then
 		Hub.Log("BASIC", "AutoDig", "Session Summary -> " .. table.concat(parts, ", "))
@@ -3315,15 +3617,81 @@ local function printDigSummary()
 		Hub.Log("BASIC", "AutoDig", "Session Summary -> No drops this batch.")
 	end
 	table.clear(sessionLoot)
+	table.clear(recentPlayerLoot)
+	table.clear(pendingBroadcastLoot)
+end
+
+-- Name-aware boundary check so "Bob" does not match "Bobby" in server broadcasts.
+local function prefixMentionsName(prefix, name)
+	if type(name) ~= "string" or name == "" then return false end
+	local start = 1
+	while true do
+		local s, e = string.find(prefix, name, start, true)
+		if not s then return false end
+		local before = (s > 1) and string.sub(prefix, s - 1, s - 1) or ""
+		local after = (e < #prefix) and string.sub(prefix, e + 1, e + 1) or ""
+		local beforeWord = before ~= "" and string.match(before, "[%w_]") ~= nil
+		local afterWord = after ~= "" and string.match(after, "[%w_]") ~= nil
+		if not beforeWord and not afterWord then return true end
+		start = s + 1
+	end
+end
+
+-- Sand Pit chat forms (Minus Elevation):
+--   Player-only : You dug up a 'Soda'. You will start with this item in the next game you play.
+--   Broadcast   : <Player> dug up an ultra rare 'Witches Brew'.
+-- Returns itemName, isBroadcast, or nil when the line is unrelated.
+local function parseDigLootMessage(txt)
+	if not txt or txt == "" then return nil, false end
+	local item = txt:match("^You dug up an? ultra rare%s*'([^']+)'")
+		or txt:match("^You dug up an?%s*'([^']+)'")
+	if item then
+		item = item:gsub("^%s+", ""):gsub("%s+$", "")
+		if item ~= "" then return item, false end
+	end
+	local prefix, broadcastItem = txt:match("^(.-) dug up an ultra rare%s*'([^']+)'")
+	if broadcastItem and prefix then
+		prefix = prefix:gsub("^%s+", ""):gsub("%s+$", "")
+		local isOwn = prefixMentionsName(prefix, player.Name)
+			or prefixMentionsName(prefix, player.DisplayName)
+		if isOwn then
+			broadcastItem = broadcastItem:gsub("^%s+", ""):gsub("%s+$", "")
+			if broadcastItem ~= "" then return broadcastItem, true end
+		end
+	end
+	return nil, false
 end
 
 Hub.AddConn(TextChatService.MessageReceived:Connect(function(msg)
 	if not Hub.Alive or not (Hub.Lobby.AutoDigOn or isRecentlyDigging) then return end
-	if not msg.TextSource then
-		local txt = stripRichText(msg.Text or "")
-		if txt ~= "" and (string.find(txt, player.Name) or string.find(txt, player.DisplayName)) then
-			recordDigLoot(txt, 1)
+	if msg.TextSource then return end
+
+	local txt = stripRichText(msg.Text or "")
+	if txt == "" then return end
+
+	local item, isBroadcast = parseDigLootMessage(txt)
+	if not item then return end
+	local key = string.lower(item)
+	local now = os.clock()
+
+	if isBroadcast then
+		-- If the player-only line was already counted, this broadcast is a duplicate.
+		local recentAt = recentPlayerLoot[key]
+		if recentAt and (now - recentAt) <= 1.5 then
+			recentPlayerLoot[key] = nil
+			return
 		end
+		pendingBroadcastLoot[key] = (pendingBroadcastLoot[key] or 0) + 1
+		recordDigLoot(item, 1)
+	else
+		-- If the server broadcast reached us first, let it stand as this item's single entry.
+		local pending = pendingBroadcastLoot[key] or 0
+		if pending > 0 then
+			pendingBroadcastLoot[key] = pending - 1
+			return
+		end
+		recentPlayerLoot[key] = now
+		recordDigLoot(item, 1)
 	end
 end))
 
@@ -3512,6 +3880,9 @@ local function resolveColumnBoundary(digRemote, x, z, seed, maxLayers, minDigY)
 end
 
 local function calibratePitSamples(digRemote)
+	-- Calibration only needs ONE real dig to discover the surface height. Further
+	-- columns are resolved lazily by the layer sweep using neighbor/warm seeds, so
+	-- we no longer burn all available digs on three sample probes.
 	local resolvedAny = false
 	for _, coord in ipairs(SAND_SAMPLE_COORDS) do
 		if not isDigRunActive() or (player:GetAttribute("Digs") or 0) <= 0 then break end
@@ -3519,16 +3890,21 @@ local function calibratePitSamples(digRemote)
 		local key = sx .. "," .. sz
 		if columnHeights[key] == nil then
 			local seed = detectedCeiling or SAND_MAX_LAYERS
-			local remain, digsLeft, dug = resolveColumnBoundary(digRemote, sx, sz, seed, SAND_MAX_LAYERS)
+			local remain, digsLeft, dug, status = resolveColumnBoundary(digRemote, sx, sz, seed, SAND_MAX_LAYERS)
+			if status == "abort" then break end
 			if remain ~= nil then
 				resolvedAny = true
 				Hub.Log("DETAILED", "AutoDig", string.format("Sample (%d,%d) resolved -> remaining top %d | Digs: %d", sx, sz, remain, digsLeft or 0))
+				if dug then break end
 			end
 		else
 			resolvedAny = true
+			-- A previous step already cut the top off this sample; if we know the
+			-- ceiling we can stop calibrating and let the sweep take over.
+			if detectedCeiling then break end
 		end
 	end
-	if resolvedAny then calibrationDone = true end
+	if resolvedAny or detectedCeiling then calibrationDone = true end
 	return calibrationDone
 end
 
@@ -3658,8 +4034,9 @@ local function runAutoDigLoop()
 
 		if waitedForRecharge then
 			waitedForRecharge = false
-			resetDigCalibration()
-			Hub.Log("DETAILED", "AutoDig", "Digs recharged—recalibrating current pit surface.")
+			-- Keep the cached pit map across recharge waits. Wiping it here forced a
+			-- fresh calibration dig on every single recharge and could stall forever.
+			Hub.Log("DETAILED", "AutoDig", "Digs recharged - resuming sweep with cached pit map.")
 		end
 
 		if Hub.LobbyLock ~= nil and Hub.LobbyLock ~= "DIG" then
@@ -3673,7 +4050,7 @@ local function runAutoDigLoop()
 
 		if ensureShovelEquipped() then
 			if not calibrationDone then
-				Hub.Log("DETAILED", "AutoDig", "Calibrating pit surface with warm-started multi-column sampling...")
+				Hub.Log("DETAILED", "AutoDig", "Calibrating pit surface with one probe dig, then lazy layer sweep...")
 				calibratePitSamples(digRemote)
 			end
 
@@ -3768,7 +4145,7 @@ local function isGuiTreeVisible(obj)
 		if cur:IsA("LayerCollector") and cur.Enabled == false then return false end
 		cur = cur.Parent
 	end
-	return true
+	return cur == playerGui
 end
 
 local function isUnderMasterHubGui(obj)
@@ -3789,12 +4166,22 @@ local function restorePlayerUIState()
 	end)
 end
 
+local function isDialogNamedGui(obj)
+	if not (obj and obj:IsA("GuiObject")) then return false end
+	return string.find(string.lower(tostring(obj.Name or "")), "dialog", 1, true) ~= nil
+end
+
 local function hideCatDialogs()
 	local newGui = playerGui:FindFirstChild("NewGuiV2")
 	if not newGui then return end
-	for _, desc in safeIpairs(newGui:GetDescendants()) do
-		if desc:IsA("GuiObject") and string.find(string.lower(tostring(desc.Name or "")), "dialog", 1, true) then
-			pcall(function() desc.Visible = false end)
+	-- Match baseline v10: only hide direct dialog containers (NewGuiV2.DialogFrame).
+	-- Never walk into descendants here: the previous version hid every nested
+	-- control whose name contained "dialog", leaving buttons invisible even after
+	-- the game reopened DialogFrame, so the prompt looked accepted but no options
+	-- were ever visible/clickable.
+	for _, child in safeIpairs(newGui:GetChildren()) do
+		if isDialogNamedGui(child) and child.Visible then
+			pcall(function() child.Visible = false end)
 		end
 	end
 end
@@ -3949,12 +4336,10 @@ end
 
 local function triggerCatPrompt(prompt, abortCheckFn, preferFirePrompt)
 	if not (prompt and prompt.Parent and prompt.Enabled) then return false end
-	local oldLoS = nil
+	-- Keep LoS disabled for the whole interaction; restoring it immediately after
+	-- the trigger can interfere with prompts whose visibility the game re-checks.
 	pcall(function()
-		oldLoS = prompt.RequiresLineOfSight
-		if prompt.RequiresLineOfSight then
-			prompt.RequiresLineOfSight = false
-		end
+		if prompt.RequiresLineOfSight then prompt.RequiresLineOfSight = false end
 	end)
 	local ok = false
 	if preferFirePrompt and type(fireproximityprompt) == "function" then
@@ -3967,10 +4352,57 @@ local function triggerCatPrompt(prompt, abortCheckFn, preferFirePrompt)
 	if not ok and type(fireproximityprompt) == "function" then
 		ok = pcall(fireproximityprompt, prompt)
 	end
-	if prompt and prompt.Parent and oldLoS ~= nil then
-		pcall(function() prompt.RequiresLineOfSight = oldLoS end)
-	end
 	return ok
+end
+
+local function getPromptWorldPosition(prompt, fallbackPart)
+	local parent = prompt and prompt.Parent
+	if parent and parent:IsA("BasePart") then return parent.Position end
+	if parent and parent:IsA("Attachment") then return parent.WorldPosition end
+	if fallbackPart and fallbackPart:IsA("BasePart") then return fallbackPart.Position end
+	return COUNTER_STAND_POS
+end
+
+local function buildCatCounterCFrame(head, prompt)
+	local standPos = COUNTER_STAND_POS
+	local anchorPos = getPromptWorldPosition(prompt, head)
+	local maxDist = tonumber(prompt and prompt.MaxActivationDistance) or 8
+	maxDist = math.clamp(maxDist, 3, 20)
+	if (anchorPos - standPos).Magnitude > maxDist * 0.72 then
+		-- Step along the same approach line to a spot comfortably inside prompt range.
+		local flat = Vector3.new(head.Position.X - standPos.X, 0, head.Position.Z - standPos.Z)
+		if flat.Magnitude > 0.1 then
+			local radius = math.clamp(maxDist * 0.45, 2.5, 5.5)
+			local closer = Vector3.new(
+				head.Position.X - flat.Unit.X * radius,
+				standPos.Y,
+				head.Position.Z - flat.Unit.Z * radius
+			)
+			standPos = closer
+		end
+	end
+	return CFrame.new(standPos, Vector3.new(head.Position.X, standPos.Y, head.Position.Z)), standPos
+end
+
+local function dialogHasCooldownHint(root)
+	if not root then return false end
+	local hints = {"cooldown", "cool down", "come back", "not ready", "already", "minute", "time remaining", "try again"}
+	local found = false
+	for _, desc in safeIpairs(root:GetDescendants()) do
+		if desc:IsA("TextLabel") and isGuiTreeVisible(desc) then
+			local text = string.lower(stripRichText(desc.Text or ""))
+			if text ~= "" then
+				for _, hint in ipairs(hints) do
+					if string.find(text, hint, 1, true) then
+						found = true
+						break
+					end
+				end
+			end
+		end
+		if found then break end
+	end
+	return found
 end
 
 local function labelMatchesWord(text, word)
@@ -4070,27 +4502,53 @@ local function interactWithCatDummy(mode)
 	root = char and char:FindFirstChild("HumanoidRootPart")
 	if not (char and root) then return "ERROR" end
 
+	-- Baseline v10 forced these on every interaction; keep that behavior rather
+	-- than relying on whatever state the previous dialog left behind.
+	pcall(function()
+		prompt.Enabled = true
+		prompt.RequiresLineOfSight = false
+	end)
+
 	camera.CameraType = Enum.CameraType.Scriptable
-	local destCF = CFrame.new(COUNTER_STAND_POS, Vector3.new(head.Position.X, COUNTER_STAND_POS.Y, head.Position.Z))
+	local destCF, standPos = buildCatCounterCFrame(head, prompt)
 	local moved = Hub.SafeTeleport(char, destCF)
 	if not moved then
 		Hub.Log("ERROR", "CatQuest", "Could not teleport to Cat Dummy counter.")
 		closeCatDialog()
 		return "ERROR"
 	end
-	camera.CFrame = CFrame.lookAt(COUNTER_STAND_POS + Vector3.new(0, 1.8, 0), head.Position)
-	task.wait(0.4)
+	camera.CFrame = CFrame.lookAt(standPos + Vector3.new(0, 1.8, 0), head.Position)
+	task.wait(0.45)
 
-	if not prompt.Parent then
-		catDummy = findCatDummy()
-		head = catDummy and (catDummy:FindFirstChild("Head") or catDummy.PrimaryPart)
+	-- Resolve the live prompt again after teleport; the server can stream/replace it.
+	catDummy = findCatDummy() or catDummy
+	head = (catDummy and (catDummy:FindFirstChild("Head") or catDummy:FindFirstChild("HumanoidRootPart") or catDummy.PrimaryPart)) or head
+	if not (prompt and prompt.Parent) then
 		prompt = catDummy and findCatPrompt(catDummy, head)
+	end
+	if prompt and prompt.Parent then
+		pcall(function()
+			prompt.Enabled = true
+			prompt.RequiresLineOfSight = false
+		end)
 	end
 	if not (prompt and prompt.Parent and prompt.Enabled) then
 		Hub.Log("BASIC", "CatQuest", "Cat Dummy prompt unavailable (" .. tostring(mode) .. ").")
 		closeCatDialog()
 		return "ERROR"
 	end
+
+	local liveChar = player.Character
+	local liveRoot = liveChar and liveChar:FindFirstChild("HumanoidRootPart")
+	local promptPos = getPromptWorldPosition(prompt, head)
+	local liveDist = liveRoot and (liveRoot.Position - promptPos).Magnitude or -1
+	Hub.Log("DETAILED", "CatQuest", string.format(
+		"Cat Dummy prompt ready: dist=%.1f max=%s hold=%.2f action=%s",
+		liveDist,
+		tostring(prompt.MaxActivationDistance),
+		tonumber(prompt.HoldDuration) or 0,
+		tostring(prompt.ActionText)
+	))
 
 	local abortFn = function()
 		return not (Hub.Alive and Hub.Lobby.AutoCatOn and Hub.IsCharacterAlive(player.Character))
@@ -4102,12 +4560,14 @@ local function interactWithCatDummy(mode)
 		return "ERROR"
 	end
 
-	local deadline = os.clock() + 8.0
+	local deadline = os.clock() + 9.0
 	local sawDialog = false
 	local clickedCount = 0
 	local positiveClicks = 0
 	local clickCounts = {}
 	local lastTriggerRetry = os.clock()
+	local retryTriggers = 0
+	local cooldownHint = false
 
 	while Hub.Alive and Hub.Lobby.AutoCatOn and os.clock() < deadline do
 		local charNow = player.Character
@@ -4115,6 +4575,7 @@ local function interactWithCatDummy(mode)
 		local dialog, buttons = findActiveCatDialog()
 		if dialog and #buttons > 0 then
 			sawDialog = true
+			if not cooldownHint then cooldownHint = dialogHasCooldownHint(dialog) end
 			local choice, score = chooseDialogButton(buttons, mode, clickCounts)
 			if not choice then
 				Hub.Log("DEBUG", "CatQuest", "Dialog visible but no safe option for " .. tostring(mode) .. " (" .. tostring(#buttons) .. " buttons).")
@@ -4148,10 +4609,17 @@ local function interactWithCatDummy(mode)
 			if sawDialog and clickedCount > 0 then
 				break
 			end
-			if not sawDialog and (os.clock() - lastTriggerRetry) > 1.1 and not abortFn() then
+			if not sawDialog and (os.clock() - lastTriggerRetry) > 1.15 and not abortFn() then
 				lastTriggerRetry = os.clock()
-				if prompt and prompt.Parent and prompt.Enabled then
-					triggerCatPrompt(prompt, abortFn, true)
+				retryTriggers += 1
+				if prompt and prompt.Parent then
+					pcall(function()
+						if not prompt.Enabled then prompt.Enabled = true end
+						prompt.RequiresLineOfSight = false
+					end)
+					local preferFire = (retryTriggers % 2) == 1
+					Hub.Log("DEBUG", "CatQuest", string.format("Retrying Cat Dummy prompt trigger [%s] (%s method).", tostring(mode), preferFire and "fire" or "hold"))
+					triggerCatPrompt(prompt, abortFn, preferFire)
 				end
 			end
 			task.wait(0.1)
@@ -4169,7 +4637,7 @@ local function interactWithCatDummy(mode)
 	if mode == "ACCEPT" then
 		if positiveClicks > 0 and clickedCount > 0 then
 			local cats = {}
-			local waitDeadline = os.clock() + 3.0
+			local waitDeadline = os.clock() + 4.0
 			repeat
 				task.wait(0.2)
 				cats = getActiveCats(pos, {}, {})
@@ -4178,11 +4646,13 @@ local function interactWithCatDummy(mode)
 				Hub.Log("DETAILED", "CatQuest", "Accept interaction confirmed (" .. tostring(#cats) .. " active cats).")
 				return "ACCEPTED"
 			end
-			Hub.Log("BASIC", "CatQuest", "Accept clicked but no active cats confirmed (dialogStillOpen=" .. tostring(dialogStillOpen) .. ").")
-			return "TIMEOUT"
+			Hub.Log("BASIC", "CatQuest", "Accept clicked but no active cats confirmed (dialogStillOpen=" .. tostring(dialogStillOpen) .. ", cooldownHint=" .. tostring(cooldownHint) .. ").")
+			if cooldownHint then return "ACCEPT_COOLDOWN" end
+			return "ACCEPT_RETRY"
 		end
-		Hub.Log("BASIC", "CatQuest", "Accept interaction not confirmed (sawDialog=" .. tostring(sawDialog) .. ", clicks=" .. tostring(clickedCount) .. ", positive=" .. tostring(positiveClicks) .. ").")
-		return "TIMEOUT"
+		Hub.Log("BASIC", "CatQuest", "Accept interaction not confirmed (sawDialog=" .. tostring(sawDialog) .. ", clicks=" .. tostring(clickedCount) .. ", positive=" .. tostring(positiveClicks) .. ", cooldownHint=" .. tostring(cooldownHint) .. ").")
+		if sawDialog and cooldownHint then return "ACCEPT_COOLDOWN" end
+		return sawDialog and "ACCEPT_RETRY" or "NO_DIALOG"
 	else
 		if positiveClicks > 0 and clickedCount > 0 then
 			-- Success is confirmed by the KittieSpawns leaving active state.
@@ -4272,7 +4742,8 @@ local function runCatCycleLoop()
 		end
 		if #activeCats == 0 and os.clock() < waitUntil then
 			local remaining = math.ceil(waitUntil - os.clock())
-			Hub.Log("BASIC", "CatQuest", string.format("On cooldown (%ds remaining). Waiting...", remaining))
+			local waitKind = pendingCatTurnIn and "Turn-in retry" or "Next Cat Quest attempt"
+			Hub.Log("BASIC", "CatQuest", string.format("%s in %ds...", waitKind, remaining))
 			while Hub.Alive and Hub.Lobby.AutoCatOn and os.clock() < waitUntil do
 				task.wait(math.min(1, math.max(0.05, waitUntil - os.clock())))
 			end
@@ -4300,8 +4771,15 @@ local function runCatCycleLoop()
 			activeCats = getActiveCats(root.Position, collectedSpots, attemptedSpots)
 			if #activeCats == 0 then
 				pendingCatTurnIn = false
-				nextCatReadyTime = os.clock() + CAT_COOLDOWN_SEC
-				Hub.Log("BASIC", "CatQuest", "No active cats available after ACCEPT (" .. tostring(acceptResult) .. "); cooldown set to 605s.")
+				local result = tostring(acceptResult or "")
+				if result == "ACCEPT_COOLDOWN" then
+					nextCatReadyTime = os.clock() + CAT_COOLDOWN_SEC
+					Hub.Log("BASIC", "CatQuest", "Server reported Cat Quest cooldown after ACCEPT; cooldown set to 605s.")
+				else
+					local retrySec = (result == "NO_DIALOG") and 8 or 15
+					nextCatReadyTime = os.clock() + retrySec
+					Hub.Log("BASIC", "CatQuest", "No active cats after ACCEPT (" .. result .. "); retrying in " .. tostring(retrySec) .. "s instead of locking out for 605s.")
+				end
 				closeCatDialog()
 				char = player.Character
 				root = char and char:FindFirstChild("HumanoidRootPart")
