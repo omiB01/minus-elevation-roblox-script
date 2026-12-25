@@ -17,6 +17,9 @@ local TextChatService = game:GetService("TextChatService")
 local TweenService = game:GetService("TweenService")
 local HttpService = game:GetService("HttpService")
 local StarterGui = game:GetService("StarterGui")
+local GuiService = game:GetService("GuiService")
+local CoreGui = nil
+pcall(function() CoreGui = game:GetService("CoreGui") end)
 
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
@@ -1168,6 +1171,7 @@ local function attachSmoothScroll(scroll, wheelStep, onUserScroll)
 	track.BackgroundTransparency = 0.25
 	track.BorderSizePixel = 0
 	track.ZIndex = 31
+	track.Active = true
 	local trackCorner = Instance.new("UICorner", track)
 	trackCorner.CornerRadius = UDim.new(1, 0)
 	trackFrame(track, "BgInput")
@@ -1225,9 +1229,75 @@ local function attachSmoothScroll(scroll, wheelStep, onUserScroll)
 	local dragging = false
 	local dragStartMouseY = 0
 	local dragStartCanvasY = 0
+	local dragWindow = nil
+
+	-- Roblox's legacy Draggable captures mouse drags from descendants too, so
+	-- grabbing the scrollbar thumb used to drag the whole hub window instead.
+	-- Temporarily disable the draggable ancestor while interacting with the bar.
+	local function suppressWindowDrag()
+		dragWindow = nil
+		local cur = host.Parent
+		while cur and cur ~= playerGui do
+			if cur:IsA("GuiObject") and cur.Draggable then
+				dragWindow = cur
+				pcall(function() cur.Draggable = false end)
+			end
+			cur = cur.Parent
+		end
+	end
+
+	local function restoreWindowDrag()
+		if dragWindow then
+			local win = dragWindow
+			dragWindow = nil
+			pcall(function()
+				if win and win.Parent then win.Draggable = true end
+			end)
+		end
+	end
+
+	local function pointInScrollRect(px, py)
+		local ap, asz = scroll.AbsolutePosition, scroll.AbsoluteSize
+		return px >= ap.X and px <= ap.X + asz.X and py >= ap.Y and py <= ap.Y + asz.Y
+	end
+
+	local function isMouseOverScroll()
+		local mp = UserInputService:GetMouseLocation()
+		-- ScreenGui.AbsolutePosition may or may not include the topbar inset
+		-- depending on how the game/executor reports mouse coordinates. Accept
+		-- both coordinate spaces, then fall back to the engine's own GUI hit test.
+		if pointInScrollRect(mp.X, mp.Y) then return true end
+		local okInset, inset = pcall(function() return GuiService:GetGuiInset() end)
+		if okInset and inset then
+			if pointInScrollRect(mp.X - inset.X, mp.Y - inset.Y) then return true end
+		end
+		local okObjs, objs = pcall(function() return UserInputService:GetGuiObjectsAtPosition(mp.X, mp.Y) end)
+		if okObjs and type(objs) == "table" then
+			for _, obj in ipairs(objs) do
+				if obj == scroll or obj == host or obj:IsDescendantOf(scroll) or obj:IsDescendantOf(host) then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	track.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			suppressWindowDrag()
+			local _, _, trackY, maxScroll = getMetrics()
+			if maxScroll > 0 and trackY > 0 then
+				local relY = math.clamp((input.Position.Y - track.AbsolutePosition.Y) / trackY, 0, 1)
+				setCanvasY(relY * maxScroll)
+				userScrolled()
+			end
+			restoreWindowDrag()
+		end
+	end)
 
 	thumb.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			suppressWindowDrag()
 			dragging = true
 			dragStartMouseY = input.Position.Y
 			dragStartCanvasY = scroll.CanvasPosition.Y
@@ -1239,9 +1309,7 @@ local function attachSmoothScroll(scroll, wheelStep, onUserScroll)
 		local itype = input.UserInputType
 		if itype == Enum.UserInputType.MouseWheel then
 			if not isGuiVisibleInTree(scroll) then return end
-			local mp = UserInputService:GetMouseLocation()
-			local ap, asz = scroll.AbsolutePosition, scroll.AbsoluteSize
-			if mp.X >= ap.X and mp.X <= ap.X + asz.X and mp.Y >= ap.Y and mp.Y <= ap.Y + asz.Y then
+			if isMouseOverScroll() then
 				setCanvasY(scroll.CanvasPosition.Y - input.Position.Z * wheelStep)
 				userScrolled()
 			end
@@ -1256,7 +1324,10 @@ local function attachSmoothScroll(scroll, wheelStep, onUserScroll)
 
 	Hub.AddConn(UserInputService.InputEnded:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = false
+			if dragging then
+				dragging = false
+				restoreWindowDrag()
+			end
 		end
 	end))
 
@@ -1347,6 +1418,64 @@ local function attachResizeGrip(win, minW, minH, onResize)
 	end))
 
 	return grip
+end
+
+-- Window dragging is limited to a dedicated handle (title label) instead of
+-- GuiObject.Draggable. Roblox's legacy Draggable moves a window from mouse
+-- drags started on ANY descendant, including a custom scrollbar thumb; our own
+-- handle-only drag guarantees scrollbar and resize-grip gestures never move
+-- the window and cannot leave the engine's drag state stuck.
+local function attachWindowDrag(win, handle)
+	if not (win and handle) then return end
+	win.Draggable = false
+	handle.Active = true
+	local dragging = false
+	local dead = false
+	local startMouse = Vector2.new()
+	local startAbsPos = Vector2.new()
+	local startPos = UDim2.new()
+	local startSize = Vector2.new()
+	win.Destroying:Connect(function()
+		dead = true
+		dragging = false
+	end)
+
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		if dead or not win.Parent then return end
+		dragging = true
+		startMouse = input.Position
+		startAbsPos = win.AbsolutePosition
+		startPos = win.Position
+		startSize = win.AbsoluteSize
+	end)
+
+	Hub.AddConn(UserInputService.InputChanged:Connect(function(input)
+		if not dragging or dead then return end
+		if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		if not win.Parent then
+			dragging = false
+			return
+		end
+		local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+		local targetX = startAbsPos.X + (input.Position.X - startMouse.X)
+		local targetY = startAbsPos.Y + (input.Position.Y - startMouse.Y)
+		local keepVisible = 90
+		local maxX = math.max(0, viewport.X - keepVisible)
+		local maxY = math.max(0, viewport.Y - 44)
+		local clampedX = math.clamp(targetX, -(startSize.X - keepVisible), maxX)
+		local clampedY = math.clamp(targetY, 0, maxY)
+		local dx = clampedX - startAbsPos.X
+		local dy = clampedY - startAbsPos.Y
+		win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + dx, startPos.Y.Scale, startPos.Y.Offset + dy)
+	end))
+
+	Hub.AddConn(UserInputService.InputEnded:Connect(function(input)
+		if not dragging then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end))
 end
 
 Hub.ThemePresets = {
@@ -1527,7 +1656,7 @@ main.Size = UDim2.new(0, 540, 0, 470)
 main.Position = UDim2.new(0.5, -270, 0.5, -235)
 main.BackgroundColor3 = T.BgMain
 main.Active = true
-main.Draggable = true
+main.Draggable = false
 Hub.StyleCard(main, 12, T.Border, "BgMain")
 Hub.MainWindow = main
 
@@ -1546,6 +1675,7 @@ titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 12
 titleLbl.TextXAlignment = Enum.TextXAlignment.Left
 trackLabel(titleLbl, "TextMain")
+attachWindowDrag(main, titleLbl)
 
 local btnResetAll = Hub.MakeButton(header, "RESET ALL", T.BgCard, T.Warning)
 btnResetAll.Size = UDim2.new(0, 76, 0, 24)
@@ -1658,8 +1788,9 @@ function Hub.CreateTab(tabName, displayLabel)
 			floatWin.Position = UDim2.new(0.5, 270, 0.5, -150)
 			floatWin.BackgroundColor3 = T.BgMain
 			floatWin.Active = true
-			floatWin.Draggable = true
+			floatWin.Draggable = false
 			Hub.StyleCard(floatWin, 10, T.Accent, "BgMain")
+			attachWindowDrag(floatWin, subTitle)
 			attachResizeGrip(floatWin, 320, 220, function()
 				if tabData.ScrollCtl then tabData.ScrollCtl.Update() end
 			end)
@@ -1882,8 +2013,9 @@ btnPopConsole.MouseButton1Click:Connect(function()
 		consoleFloat.Position = UDim2.new(0.5, -235, 1, -300)
 		consoleFloat.BackgroundColor3 = T.BgConsole
 		consoleFloat.Active = true
-		consoleFloat.Draggable = true
+		consoleFloat.Draggable = false
 		Hub.StyleCard(consoleFloat, 10, T.Accent, "BgConsole")
+		attachWindowDrag(consoleFloat, cTitle)
 		attachResizeGrip(consoleFloat, 340, 190, function()
 			consoleCtl.Update()
 		end)
@@ -4140,12 +4272,12 @@ end
 local function isGuiTreeVisible(obj)
 	if not (obj and obj.Parent) then return false end
 	local cur = obj
-	while cur and cur ~= playerGui do
+	while cur do
 		if cur:IsA("GuiObject") and cur.Visible == false then return false end
 		if cur:IsA("LayerCollector") and cur.Enabled == false then return false end
 		cur = cur.Parent
 	end
-	return cur == playerGui
+	return true
 end
 
 local function isUnderMasterHubGui(obj)
@@ -4224,13 +4356,24 @@ end
 
 local function findActiveCatDialog()
 	local roots = {}
-	for _, desc in safeIpairs(playerGui:GetDescendants()) do
-		if desc:IsA("GuiObject") and not isUnderMasterHubGui(desc)
-			and string.find(string.lower(tostring(desc.Name or "")), "dialog", 1, true)
-			and isGuiTreeVisible(desc) then
-			table.insert(roots, desc)
+	local foundRoots = {}
+	local function scanForDialogs(container)
+		if not container then return end
+		local ok, descs = pcall(function() return container:GetDescendants() end)
+		if not ok or type(descs) ~= "table" then return end
+		for _, desc in safeIpairs(descs) do
+			if desc:IsA("GuiObject") and not isUnderMasterHubGui(desc)
+				and string.find(string.lower(tostring(desc.Name or "")), "dialog", 1, true)
+				and isGuiTreeVisible(desc) and not foundRoots[desc] then
+				foundRoots[desc] = true
+				table.insert(roots, desc)
+			end
 		end
 	end
+	scanForDialogs(playerGui)
+	if CoreGui then pcall(function() scanForDialogs(CoreGui) end) end
+	local npcs = Workspace:FindFirstChild("NPCs")
+	if npcs then pcall(function() scanForDialogs(npcs) end) end
 	table.sort(roots, function(a, b)
 		local an = string.lower(tostring(a.Name or ""))
 		local bn = string.lower(tostring(b.Name or ""))
@@ -4335,24 +4478,52 @@ local function findCatPrompt(catDummy, head)
 end
 
 local function triggerCatPrompt(prompt, abortCheckFn, preferFirePrompt)
-	if not (prompt and prompt.Parent and prompt.Enabled) then return false end
-	-- Keep LoS disabled for the whole interaction; restoring it immediately after
-	-- the trigger can interfere with prompts whose visibility the game re-checks.
+	if not (prompt and prompt.Parent) then return false end
 	pcall(function()
+		if not prompt.Enabled then prompt.Enabled = true end
 		if prompt.RequiresLineOfSight then prompt.RequiresLineOfSight = false end
 	end)
-	local ok = false
-	if preferFirePrompt and type(fireproximityprompt) == "function" then
-		ok = pcall(fireproximityprompt, prompt)
+	if not prompt.Enabled then return false end
+
+	-- Drive the prompt's own hold input first. fireproximityprompt only invokes
+	-- the server remote; if the game listens to the client-side
+	-- ProximityPrompt.Triggered event to open DialogFrame, firing the remote can
+	-- leave the dialog closed. Native hold fires the same client path as a real
+	-- key press/E hold.
+	local function nativeHold()
+		local hold = math.max(0.05, tonumber(prompt.HoldDuration) or 0)
+		local aborted = false
+		local good = pcall(function()
+			prompt:InputHoldBegin()
+			local deadline = os.clock() + hold + 0.08
+			while os.clock() < deadline do
+				if abortCheckFn and abortCheckFn() then
+					aborted = true
+					break
+				end
+				task.wait(0.03)
+			end
+			pcall(function() prompt:InputHoldEnd() end)
+		end)
+		return good and not aborted, aborted
 	end
-	if not ok and type(Hub.TriggerPrompt) == "function" then
-		local good, res = pcall(Hub.TriggerPrompt, prompt, abortCheckFn)
-		ok = good and res == true
+
+	local function firePrompt()
+		if type(fireproximityprompt) ~= "function" then return false end
+		return pcall(fireproximityprompt, prompt)
 	end
-	if not ok and type(fireproximityprompt) == "function" then
-		ok = pcall(fireproximityprompt, prompt)
+
+	if preferFirePrompt then
+		if firePrompt() then return true end
+		local nativeOk, aborted = nativeHold()
+		if nativeOk or aborted then return nativeOk end
+		return false
 	end
-	return ok
+
+	local nativeOk, aborted = nativeHold()
+	if nativeOk then return true end
+	if aborted then return false end
+	return firePrompt()
 end
 
 local function getPromptWorldPosition(prompt, fallbackPart)
@@ -4366,22 +4537,27 @@ end
 local function buildCatCounterCFrame(head, prompt)
 	local standPos = COUNTER_STAND_POS
 	local anchorPos = getPromptWorldPosition(prompt, head)
+	local rawDist = (anchorPos - standPos).Magnitude
 	local maxDist = tonumber(prompt and prompt.MaxActivationDistance) or 8
 	maxDist = math.clamp(maxDist, 3, 20)
-	if (anchorPos - standPos).Magnitude > maxDist * 0.72 then
-		-- Step along the same approach line to a spot comfortably inside prompt range.
+	local nudged = false
+	-- Use the known-good baseline counter spot whenever the prompt is already in
+	-- range. Only nudge closer if the prompt truly sits out of activation range,
+	-- otherwise we risk teleporting onto/behind the counter where the server can
+	-- reject the prompt interaction.
+	if rawDist > maxDist * 0.98 then
 		local flat = Vector3.new(head.Position.X - standPos.X, 0, head.Position.Z - standPos.Z)
 		if flat.Magnitude > 0.1 then
-			local radius = math.clamp(maxDist * 0.45, 2.5, 5.5)
-			local closer = Vector3.new(
-				head.Position.X - flat.Unit.X * radius,
+			local targetDist = math.max(1.5, maxDist * 0.8)
+			standPos = Vector3.new(
+				head.Position.X - flat.Unit.X * targetDist,
 				standPos.Y,
-				head.Position.Z - flat.Unit.Z * radius
+				head.Position.Z - flat.Unit.Z * targetDist
 			)
-			standPos = closer
+			nudged = true
 		end
 	end
-	return CFrame.new(standPos, Vector3.new(head.Position.X, standPos.Y, head.Position.Z)), standPos
+	return CFrame.new(standPos, head.Position), standPos, nudged, rawDist
 end
 
 local function dialogHasCooldownHint(root)
