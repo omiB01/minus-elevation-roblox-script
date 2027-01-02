@@ -3852,6 +3852,19 @@ lobbyStatusLbl.TextSize = 11
 lobbyStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
 trackLabel(lobbyStatusLbl, "TextMain")
 
+-- Live status formatter: called on every Digs attribute change and lock change
+-- so the LOBBY card never shows a stale dig count between loop iterations.
+local function refreshLobbyStatusLabel()
+	if not (lobbyStatusLbl and lobbyStatusLbl.Parent) then return end
+	local digs = tonumber(player:GetAttribute("Digs")) or 0
+	local text = string.format("Lobby Lock: %s | Digs: %d", tostring(Hub.LobbyLock or "IDLE"), digs)
+	if lobbyStatusLbl.Text ~= text then
+		lobbyStatusLbl.Text = text
+	end
+end
+refreshLobbyStatusLabel()
+Hub.AddConn(player:GetAttributeChangedSignal("Digs"):Connect(refreshLobbyStatusLabel))
+
 local lRow1 = Instance.new("Frame", lobbyScroll)
 lRow1.Size = UDim2.new(1, 0, 0, 28)
 lRow1.BackgroundTransparency = 1
@@ -4396,9 +4409,7 @@ local function runAutoDigLoop()
 
 	while Hub.Alive and Hub.Lobby.AutoDigOn do
 		local digs = player:GetAttribute("Digs") or 0
-		if lobbyStatusLbl and lobbyStatusLbl.Parent then
-			lobbyStatusLbl.Text = string.format("Lobby Lock: %s | Digs: %d", tostring(Hub.LobbyLock or "IDLE"), digs)
-		end
+		refreshLobbyStatusLabel()
 
 		if digs <= 0 then
 			waitedForRecharge = true
@@ -4420,6 +4431,7 @@ local function runAutoDigLoop()
 		end
 
 		Hub.LobbyLock = "DIG"
+		refreshLobbyStatusLabel()
 		isRecentlyDigging = true
 
 		if ensureShovelEquipped() then
@@ -4461,11 +4473,13 @@ local function runAutoDigLoop()
 
 		isRecentlyDigging = false
 		if Hub.LobbyLock == "DIG" then Hub.LobbyLock = nil end
+		refreshLobbyStatusLabel()
 		task.wait(0.5)
 	end
 
 	isRecentlyDigging = false
 	if Hub.LobbyLock == "DIG" then Hub.LobbyLock = nil end
+	refreshLobbyStatusLabel()
 end
 
 function Hub.Lobby.ToggleAutoDig()
@@ -4869,6 +4883,23 @@ local function scoreDialogLabel(label, mode)
 	return score, negative
 end
 
+local CAT_TURNIN_HARD_EXITS = {
+	"leave", "cancel", "decline", "exit", "close", "goodbye", "bye",
+	"refuse", "reject", "not now", "never", "dont", "don't", "no", "nope", "stop",
+}
+
+local function isTurnInExitLabel(label)
+	local text = string.lower(tostring(label or ""))
+	for _, word in ipairs(CAT_TURNIN_HARD_EXITS) do
+		if #word <= 3 then
+			if labelMatchesWord(text, word) then return true end
+		elseif string.find(text, word, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
 local function chooseDialogButton(buttons, mode, clickCounts)
 	local best, bestScore, bestNegative = nil, -999, true
 	for _, entry in ipairs(buttons) do
@@ -4885,6 +4916,25 @@ local function chooseDialogButton(buttons, mode, clickCounts)
 		bestScore = 1
 	end
 	if not best or bestNegative or bestScore <= 0 then
+		-- The verified older script simply clicked through the first visible
+		-- turn-in option. The strict matcher rejects valid lines like
+		-- "I'm back with the cats" (contains "back"). Fall back to the first
+		-- non-exit option, or the first option if only exits are listed.
+		if mode == "TURNIN" and #buttons > 0 then
+			local fallback = nil
+			for _, entry in ipairs(buttons) do
+				local key = string.lower(entry.label or "")
+				if ((clickCounts and clickCounts[key]) or 0) < 2 then
+					if not fallback then fallback = entry end
+					if not isTurnInExitLabel(entry.label) then
+						return entry, 1
+					end
+				end
+			end
+			if fallback then
+				return fallback, 1
+			end
+		end
 		return nil, bestScore
 	end
 	return best, bestScore
@@ -5005,7 +5055,11 @@ local function interactWithCatDummy(mode)
 			if not cooldownHint then cooldownHint = dialogHasCooldownHint(dialog) end
 			local choice, score = chooseDialogButton(buttons, mode, clickCounts)
 			if not choice then
-				Hub.Log("DEBUG", "CatQuest", "Dialog visible but no safe option for " .. tostring(mode) .. " (" .. tostring(#buttons) .. " buttons).")
+				local labels = {}
+				for i, entry in ipairs(buttons) do
+					labels[i] = tostring(entry.label or "")
+				end
+				Hub.Log("DETAILED", "CatQuest", "Dialog visible but no safe option for " .. tostring(mode) .. " (" .. tostring(#buttons) .. " buttons: " .. table.concat(labels, " | ") .. ").")
 				task.wait(0.25)
 			else
 				local label = choice.label or ""
@@ -5191,9 +5245,7 @@ local function runCatCycleLoop()
 		end
 
 		Hub.LobbyLock = "CATS"
-		if lobbyStatusLbl and lobbyStatusLbl.Parent then
-			lobbyStatusLbl.Text = string.format("Lobby Lock: CATS | Digs: %d", player:GetAttribute("Digs") or 0)
-		end
+		refreshLobbyStatusLabel()
 
 		local startCF = root.CFrame
 		local startCamCF = camera.CFrame
@@ -5328,16 +5380,12 @@ local function runCatCycleLoop()
 		end
 
 		if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
-		if lobbyStatusLbl and lobbyStatusLbl.Parent then
-			lobbyStatusLbl.Text = string.format("Lobby Lock: IDLE | Digs: %d", player:GetAttribute("Digs") or 0)
-		end
+		refreshLobbyStatusLabel()
 	end
 
 	if Hub.LobbyLock == "CATS" then Hub.LobbyLock = nil end
 	closeCatDialog()
-	if lobbyStatusLbl and lobbyStatusLbl.Parent then
-		lobbyStatusLbl.Text = string.format("Lobby Lock: IDLE | Digs: %d", player:GetAttribute("Digs") or 0)
-	end
+	refreshLobbyStatusLabel()
 	Hub.Log("BASIC", "CatQuest", "Cat Quest Cycle loop stopped.")
 end
 
