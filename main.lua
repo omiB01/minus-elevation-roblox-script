@@ -367,7 +367,7 @@ Hub.Cache = {
 }
 
 local function trackDescendant(obj)
-	if not Hub.Alive or not obj then return end
+	if not Hub.Alive or not obj or not obj.Parent then return end
 	if obj:IsA("ProximityPrompt") then
 		Hub.Cache.Prompts[obj] = true
 	elseif obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid") and obj ~= player.Character then
@@ -381,8 +381,13 @@ local function untrackDescendant(obj)
 end
 
 task.spawn(function()
-	for _, obj in safeIpairs(Workspace:GetDescendants()) do
-		trackDescendant(obj)
+	local list = Workspace:GetDescendants()
+	for i = 1, #list do
+		if not Hub.Alive then return end
+		trackDescendant(list[i])
+		if i % 400 == 0 then
+			task.wait()
+		end
 	end
 end)
 
@@ -652,18 +657,17 @@ local function isGuiOrEffectActive(obj)
 	if obj:IsA("GuiObject") then
 		local cur = obj
 		while cur and cur ~= playerGui do
-			if cur:IsA("GuiObject") and not cur.Visible then return false end
-			if cur:IsA("LayerCollector") and not cur.Enabled then return false end
+			if cur:IsA("GuiObject") then
+				if cur.Visible == false then return false end
+			elseif cur:IsA("LayerCollector") then
+				if cur.Enabled == false then return false end
+			end
 			cur = cur.Parent
 		end
 		if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
-			if (safeProp(obj, "ImageTransparency") or 0) >= 0.985 then return false end
-		end
-		if obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
-			local txt = tostring(safeProp(obj, "Text") or "")
-			local txtTrans = safeProp(obj, "TextTransparency") or 0
-			if txtTrans >= 0.985 and txt == "" then return false end
-			if txt == "" and (safeProp(obj, "Image") or "") == "" then return false end
+			if (obj.ImageTransparency or 0) >= 0.985 then return false end
+		elseif obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+			if obj.Text == "" then return false end
 		end
 		return true
 	end
@@ -695,15 +699,43 @@ local function isTruthyDebuffAttr(v)
 	return true
 end
 
-local function isInsideExcludedGui(obj)
-	local cur = obj.Parent
-	while cur and cur ~= playerGui do
-		local n = string.lower(tostring(cur.Name or ""))
-		if n == "inventoryframe" or n == "dialogframe" or n == "pathholder"
-			or n == "shopframe" or n == "shopstallframe" or n == "masterdevhubv2" then
-			return true
+local EXCLUDED_DEBUFF_GUI_NAMES = {
+	inventoryframe = true,
+	dialogframe = true,
+	pathholder = true,
+	shopframe = true,
+	shopstallframe = true,
+	masterdevhubv2 = true,
+}
+local debuffScanStack = {}
+
+-- Scans one GUI subtree, pruning the hub's own window and game panels that can
+-- never hold a Trance/Ashen/Lure indicator. Avoids walking every ancestor name
+-- and avoids pcall property reads for nodes that are not relevant.
+local function scanGuiSubtreeForPullDebuff(root)
+	table.clear(debuffScanStack)
+	debuffScanStack[1] = root
+	local top = 1
+	while top > 0 do
+		local obj = debuffScanStack[top]
+		debuffScanStack[top] = nil
+		top -= 1
+		local lname = string.lower(obj.Name)
+		if not EXCLUDED_DEBUFF_GUI_NAMES[lname] then
+			if PULL_DEBUFF_NAMES[lname] and isGuiOrEffectActive(obj) then
+				return true
+			end
+			if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and isGuiOrEffectActive(obj) then
+				local t = string.lower(obj.Text or "")
+				if t == "trance" or t == "ashen" or t == "lure" then
+					return true
+				end
+			end
+			for _, child in ipairs(obj:GetChildren()) do
+				top += 1
+				debuffScanStack[top] = child
+			end
 		end
-		cur = cur.Parent
 	end
 	return false
 end
@@ -729,29 +761,11 @@ function Hub.HasActivePullDebuff()
 		if isTruthyDebuffAttr(v) and PULL_DEBUFF_NAMES[string.lower(tostring(k))] then return true end
 	end
 
-	for _, desc in safeIpairs(char:GetDescendants()) do
-		if PULL_DEBUFF_NAMES[string.lower(tostring(desc.Name or ""))] and isGuiOrEffectActive(desc) then
-			return true
-		end
-		if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and isGuiOrEffectActive(desc) then
-			local t = string.lower(tostring(desc.Text or ""))
-			if t == "trance" or t == "ashen" or t == "lure" then
-				return true
-			end
-		end
-	end
+	if scanGuiSubtreeForPullDebuff(char) then return true end
 
-	for _, desc in safeIpairs(playerGui:GetDescendants()) do
-		if not isInsideExcludedGui(desc) then
-			if PULL_DEBUFF_NAMES[string.lower(tostring(desc.Name or ""))] and isGuiOrEffectActive(desc) then
-				return true
-			end
-			if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and isGuiOrEffectActive(desc) then
-				local t = string.lower(tostring(desc.Text or ""))
-				if t == "trance" or t == "ashen" or t == "lure" then
-					return true
-				end
-			end
+	for _, top in ipairs(playerGui:GetChildren()) do
+		if top ~= Hub.Gui and scanGuiSubtreeForPullDebuff(top) then
+			return true
 		end
 	end
 
@@ -1202,15 +1216,34 @@ local function attachSmoothScroll(scroll, wheelStep, onUserScroll)
 		return windowY, canvasY, trackY, maxScroll, thumbY
 	end
 
+	local lastThumbH = -1
+	local lastThumbPos = -1
+	local lastBarVisible = nil
+	local lastTrackTrans = nil
 	local function updateThumb()
 		if not (host.Parent and track.Parent and thumb.Parent) then return end
 		local _, _, trackY, maxScroll, thumbY = getMetrics()
 		local span = math.max(1, trackY - thumbY)
 		local rel = (maxScroll > 0) and math.clamp(scroll.CanvasPosition.Y / maxScroll, 0, 1) or 0
-		thumb.Size = UDim2.new(1, 0, 0, thumbY)
-		thumb.Position = UDim2.new(0.5, 0, 0, math.floor(rel * span + 0.5))
-		thumb.Visible = maxScroll > 0.5
-		track.BackgroundTransparency = (maxScroll > 0.5) and 0.25 or 1
+		local pos = math.floor(rel * span + 0.5)
+		local visible = maxScroll > 0.5
+		if thumbY ~= lastThumbH then
+			lastThumbH = thumbY
+			thumb.Size = UDim2.new(1, 0, 0, thumbY)
+		end
+		if pos ~= lastThumbPos then
+			lastThumbPos = pos
+			thumb.Position = UDim2.new(0.5, 0, 0, pos)
+		end
+		if visible ~= lastBarVisible then
+			lastBarVisible = visible
+			thumb.Visible = visible
+		end
+		local trackTrans = visible and 0.25 or 1
+		if trackTrans ~= lastTrackTrans then
+			lastTrackTrans = trackTrans
+			track.BackgroundTransparency = trackTrans
+		end
 	end
 
 	local function setCanvasY(y)
@@ -1331,9 +1364,15 @@ local function attachSmoothScroll(scroll, wheelStep, onUserScroll)
 		end
 	end))
 
+	local thumbRefreshScheduled = false
 	local function refreshThumb()
 		updateThumb()
-		task.defer(updateThumb)
+		if thumbRefreshScheduled then return end
+		thumbRefreshScheduled = true
+		task.defer(function()
+			thumbRefreshScheduled = false
+			updateThumb()
+		end)
 	end
 	scroll:GetPropertyChangedSignal("CanvasPosition"):Connect(refreshThumb)
 	scroll:GetPropertyChangedSignal("CanvasSize"):Connect(refreshThumb)
@@ -1721,6 +1760,20 @@ function Hub.SelectTab(tabName)
 			data.Container.Visible = isSelected
 		end
 	end
+	if Hub.OnTabSelected then
+		pcall(Hub.OnTabSelected, tabName)
+	end
+end
+
+-- True only when a tab's content can actually be seen (main window showing that
+-- tab, or the tab is popped out into its own floating window).
+function Hub.IsTabOnScreen(tabName)
+	local data = Hub.Tabs and Hub.Tabs[tabName]
+	if not data then return false end
+	if data.IsPoppedOut and data.FloatWin and data.FloatWin.Parent then
+		return true
+	end
+	return main ~= nil and main.Visible == true and Hub.ActiveTabName == tabName
 end
 
 function Hub.CreateTab(tabName, displayLabel)
@@ -1901,6 +1954,9 @@ end)
 local MAX_CONSOLE_ROWS = 90
 local consoleRows = {}
 local consoleOrder = 0
+local isConsolePopped = false
+local pendingConsoleLines = {}
+local consoleFlushScheduled = false
 
 local function consoleRowColor(level)
 	return (level == "ERROR") and Color3.fromRGB(255, 110, 115)
@@ -1952,6 +2008,7 @@ local function rebuildConsoleLines()
 		if ch:IsA("TextLabel") then ch:Destroy() end
 	end
 	table.clear(consoleRows)
+	table.clear(pendingConsoleLines)
 	consoleOrder = 0
 	local currentRank = LEVEL_RANK[Hub.Verbosity] or 2
 	for idx = 1, #Hub.LogHistory do
@@ -1964,14 +2021,38 @@ local function rebuildConsoleLines()
 	consoleCtl.Update()
 	scrollConsoleToBottom()
 end
+Hub.RefreshConsoleLines = rebuildConsoleLines
+
+local function consoleIsOnScreen()
+	return (main and main.Visible) or isConsolePopped
+end
+
+local function flushConsoleQueue()
+	consoleFlushScheduled = false
+	if #pendingConsoleLines == 0 then return end
+	if not consoleIsOnScreen() then
+		table.clear(pendingConsoleLines)
+		return
+	end
+	for i = 1, #pendingConsoleLines do
+		local item = pendingConsoleLines[i]
+		table.insert(consoleRows, makeConsoleRow(item.level, item.text))
+	end
+	table.clear(pendingConsoleLines)
+	trimConsoleRows()
+	consoleCtl.Update()
+	scrollConsoleToBottom()
+end
 
 local function appendConsoleLine(level, text)
 	local currentRank = LEVEL_RANK[Hub.Verbosity] or 2
 	if (LEVEL_RANK[level] or 2) > currentRank then return end
-	table.insert(consoleRows, makeConsoleRow(level, text))
-	trimConsoleRows()
-	consoleCtl.Update()
-	scrollConsoleToBottom()
+	if not consoleIsOnScreen() then return end
+	pendingConsoleLines[#pendingConsoleLines + 1] = {level = level, text = text}
+	if not consoleFlushScheduled then
+		consoleFlushScheduled = true
+		task.defer(flushConsoleQueue)
+	end
 end
 
 Hub.OnLogAdded = appendConsoleLine
@@ -1999,7 +2080,6 @@ btnClearLog.MouseButton1Click:Connect(function()
 	rebuildConsoleLines()
 end)
 
-local isConsolePopped = false
 local consoleFloat = nil
 btnPopConsole.MouseButton1Click:Connect(function()
 	if not isConsolePopped then
@@ -2168,14 +2248,14 @@ function Hub.Round.ToggleRadar()
 	Hub.Log("DEBUG", "ROUND", "Entity Radar visible: " .. tostring(Hub.Round.RadarVisible))
 end
 
+local radarLoSrayParams = RaycastParams.new()
+radarLoSrayParams.FilterType = Enum.RaycastFilterType.Exclude
 local function checkEntityLoS(ent, char, root)
 	if not (ent and char and root) then return false end
 	local eye = ent:IsA("Model") and (ent:FindFirstChild("Head") or ent.PrimaryPart or ent:FindFirstChild("HumanoidRootPart")) or ent
 	if not (eye and eye:IsA("BasePart")) then return false end
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = {ent, char}
-	local hit = Workspace:Raycast(eye.Position, root.Position - eye.Position, params)
+	radarLoSrayParams.FilterDescendantsInstances = {ent, char}
+	local hit = Workspace:Raycast(eye.Position, root.Position - eye.Position, radarLoSrayParams)
 	return (not hit or not hit.Instance.CanCollide)
 end
 
@@ -2368,43 +2448,52 @@ end
 
 local function scanVendingMachines()
 	local found = {}
-	local seenPrompts = {}
 	local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+	local map = Workspace:FindFirstChild("Map")
+	local snackFolder = map and map:FindFirstChild("SnackMachines")
 
-	local snackFolder = Workspace:FindFirstChild("Map") and Workspace.Map:FindFirstChild("SnackMachines")
-	local searchRoots = snackFolder and {snackFolder} or {Workspace}
-
-	for _, sRoot in safeIpairs(searchRoots) do
-		for _, desc in safeIpairs(sRoot:GetDescendants()) do
-			if desc:IsA("ProximityPrompt") and not seenPrompts[desc] then
-				local pNameLower = string.lower(desc.Name)
-				local pathLower = string.lower(desc:GetFullName() .. " " .. tostring(desc.ObjectText) .. " " .. tostring(desc.ActionText))
-				if string.find(pNameLower, "vending") or string.find(pathLower, "snackmachine") or string.find(pathLower, "vending") then
-					seenPrompts[desc] = true
-					local machineModel = desc:FindFirstAncestorWhichIsA("Model")
-					if machineModel == Workspace.Map or machineModel == snackFolder then
-						machineModel = nil
+	-- Uses the event-maintained prompt cache instead of scanning the whole
+	-- Workspace descendant tree every refresh.
+	for prompt, _ in pairs(Hub.Cache.Prompts) do
+		if prompt and prompt.Parent then
+			local accepted = false
+			if snackFolder and prompt:IsDescendantOf(snackFolder) then
+				accepted = true
+			else
+				local pNameLower = string.lower(prompt.Name)
+				if string.find(pNameLower, "vending") then
+					accepted = true
+				else
+					local pathLower = string.lower(prompt:GetFullName() .. " " .. tostring(prompt.ObjectText) .. " " .. tostring(prompt.ActionText))
+					if string.find(pathLower, "snackmachine") or string.find(pathLower, "vending") then
+						accepted = true
 					end
-					local anchorPart = (desc.Parent and desc.Parent:IsA("BasePart")) and desc.Parent
-						or (machineModel and (machineModel:FindFirstChild("Dispense") or machineModel.PrimaryPart or machineModel:FindFirstChildWhichIsA("BasePart")))
-						or nil
-
-					local frontCF = getFrontCFrameForAnchor(desc, machineModel, anchorPart)
-					local colorLabel = machineModel and machineModel.Name or (anchorPart and anchorPart.Name or "Machine")
-					local itemName, costText = parseVendingPrompt(desc)
-					local dist = (root and frontCF) and math.floor((frontCF.Position - root.Position).Magnitude) or 9999
-
-					table.insert(found, {
-						prompt = desc,
-						model = machineModel,
-						anchor = anchorPart,
-						colorLabel = colorLabel,
-						itemName = itemName,
-						costText = costText,
-						frontCF = frontCF,
-						dist = dist,
-					})
 				end
+			end
+			if accepted then
+				local machineModel = prompt:FindFirstAncestorWhichIsA("Model")
+				if machineModel == map or machineModel == snackFolder then
+					machineModel = nil
+				end
+				local anchorPart = (prompt.Parent and prompt.Parent:IsA("BasePart")) and prompt.Parent
+					or (machineModel and (machineModel:FindFirstChild("Dispense") or machineModel.PrimaryPart or machineModel:FindFirstChildWhichIsA("BasePart")))
+					or nil
+
+				local frontCF = getFrontCFrameForAnchor(prompt, machineModel, anchorPart)
+				local colorLabel = machineModel and machineModel.Name or (anchorPart and anchorPart.Name or "Machine")
+				local itemName, costText = parseVendingPrompt(prompt)
+				local dist = (root and frontCF) and math.floor((frontCF.Position - root.Position).Magnitude) or 9999
+
+				table.insert(found, {
+					prompt = prompt,
+					model = machineModel,
+					anchor = anchorPart,
+					colorLabel = colorLabel,
+					itemName = itemName,
+					costText = costText,
+					frontCF = frontCF,
+					dist = dist,
+				})
 			end
 		end
 	end
@@ -2416,10 +2505,37 @@ local function scanVendingMachines()
 	return found
 end
 
+local lastVendSnapshot = nil
 local function refreshVendingUI()
 	local machines = scanVendingMachines()
 	syncVendingHighlights(machines)
 	vendHdr.Text = string.format("VENDING MACHINES — Found: %d", #machines)
+
+	-- Only tear down and rebuild rows when the list data actually changed.
+	local changed = true
+	local prev = lastVendSnapshot
+	if prev and #prev == #machines then
+		changed = false
+		for i, m in ipairs(machines) do
+			local p = prev[i]
+			if p.prompt ~= m.prompt or p.colorLabel ~= m.colorLabel or p.itemName ~= m.itemName
+				or p.costText ~= m.costText or p.dist ~= m.dist then
+				changed = true
+				break
+			end
+		end
+	end
+	if not changed then return end
+	lastVendSnapshot = {}
+	for i, m in ipairs(machines) do
+		lastVendSnapshot[i] = {
+			prompt = m.prompt,
+			colorLabel = m.colorLabel,
+			itemName = m.itemName,
+			costText = m.costText,
+			dist = m.dist,
+		}
+	end
 
 	Hub.RenderCompactList(vendList, machines, "No vending machines on current map.", 24, function(m)
 		local row = Instance.new("Frame")
@@ -2600,10 +2716,37 @@ local function scanShopStalls()
 	return found
 end
 
+local lastShopSnapshot = nil
 local function refreshShopUI()
 	local stalls = scanShopStalls()
 	syncShopHighlights(stalls)
 	shopHdr.Text = string.format("SHOP STALLS (%s) — Found: %d", Hub.Config.ShopFilter or "ALL", #stalls)
+
+	-- Only tear down and rebuild rows when the list data actually changed.
+	local changed = true
+	local prev = lastShopSnapshot
+	if prev and #prev == #stalls then
+		changed = false
+		for i, st in ipairs(stalls) do
+			local p = prev[i]
+			if p.prompt ~= st.prompt or p.currency ~= st.currency or p.itemName ~= st.itemName
+				or p.costText ~= st.costText or p.dist ~= st.dist then
+				changed = true
+				break
+			end
+		end
+	end
+	if not changed then return end
+	lastShopSnapshot = {}
+	for i, st in ipairs(stalls) do
+		lastShopSnapshot[i] = {
+			prompt = st.prompt,
+			currency = st.currency,
+			itemName = st.itemName,
+			costText = st.costText,
+			dist = st.dist,
+		}
+	end
 
 	Hub.RenderCompactList(shopList, stalls, "No shop stalls detected.", 24, function(st)
 		local row = Instance.new("Frame")
@@ -2663,6 +2806,7 @@ btnShopHL.MouseButton1Click:Connect(function()
 end)
 
 btnShopScan.MouseButton1Click:Connect(refreshShopUI)
+Hub.RefreshShopUI = refreshShopUI
 
 -- Guarded Button Cooldown Helpers
 local function getGuardedKey(inst)
@@ -2947,11 +3091,13 @@ end
 
 local radarThrottle = 0
 local scanCardThrottle = 0
+local buttonHLActive = false
 Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	if not Hub.Alive then return end
 	local entitiesFolder = Workspace:FindFirstChild("Entities")
 	local char = player.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local roundOnScreen = Hub.IsTabOnScreen("ROUND")
 
 	if Hub.Round.ShieldOn and root and char then
 		applyWallSlidingRepulsion(char, root)
@@ -2960,8 +3106,12 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	scanCardThrottle += dt
 	if scanCardThrottle >= 3.0 then
 		scanCardThrottle = 0
-		pcall(refreshVendingUI)
-		pcall(refreshShopUI)
+		if roundOnScreen or Hub.Round.VendingEspOn then
+			pcall(refreshVendingUI)
+		end
+		if roundOnScreen or Hub.Round.ShopEspOn then
+			pcall(refreshShopUI)
+		end
 	end
 
 	radarThrottle += dt
@@ -2969,6 +3119,7 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	radarThrottle = 0
 
 	local activeEnts = entitiesFolder and entitiesFolder:GetChildren() or {}
+	local radarUIOnScreen = roundOnScreen and Hub.Round.RadarVisible
 	radarHdr.Text = string.format("LIVE ENTITY RADAR [U: Toggle] — Active: %d", #activeEnts)
 
 	local seen = {}
@@ -3018,7 +3169,7 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 			end
 		end
 
-		if Hub.Round.RadarVisible then
+		if radarUIOnScreen then
 			local row = radarRows[ent]
 			if not row then
 				row = Instance.new("TextLabel", radarList)
@@ -3042,19 +3193,28 @@ Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
-	for ent, row in pairs(radarRows) do
-		if not seen[ent] then
-			row:Destroy()
-			radarRows[ent] = nil
+	if radarUIOnScreen then
+		for ent, row in pairs(radarRows) do
+			if not seen[ent] then
+				row:Destroy()
+				radarRows[ent] = nil
+			end
 		end
 	end
 
+	if Hub.Round.ButtonEspOn then
+		buttonHLActive = true
+	end
 	local btnFolder = Workspace:FindFirstChild("Buttons")
-	if btnFolder then
+	if btnFolder and (Hub.Round.ButtonEspOn or buttonHLActive) then
+		local btnEspOn = Hub.Round.ButtonEspOn
+		if not btnEspOn then
+			buttonHLActive = false
+		end
 		for _, obj in safeIpairs(btnFolder:GetDescendants()) do
 			if obj:IsA("ProximityPrompt") and obj.Parent and obj.Parent:IsA("BasePart") then
 				local bhl = obj.Parent:FindFirstChild("HubButtonHL")
-				if Hub.Round.ButtonEspOn and obj.Enabled then
+				if btnEspOn and obj.Enabled then
 					if not bhl then
 						bhl = Instance.new("Highlight", obj.Parent)
 						bhl.Name = "HubButtonHL"
@@ -3587,9 +3747,21 @@ table.insert(Hub.ResetCallbacks, function()
 	end
 end)
 
+local function anyItemEspOn()
+	for _, on in pairs(Hub.Items.EspTypes) do
+		if on then return true end
+	end
+	return false
+end
+local function itemsUiNeeded()
+	if anyItemEspOn() then return true end
+	return Hub.IsTabOnScreen("ITEMS")
+end
 Hub.SafeSpawn("ItemsRefreshLoop", function()
 	while Hub.Alive do
-		Hub.Items.RefreshUI()
+		if itemsUiNeeded() then
+			Hub.Items.RefreshUI()
+		end
 		task.wait(1)
 	end
 end)
@@ -5891,9 +6063,12 @@ local function refreshPlayerList()
 	end
 end
 
+Hub.RefreshPlayerList = refreshPlayerList
 Hub.SafeSpawn("PlayerListLoop", function()
 	while Hub.Alive do
-		refreshPlayerList()
+		if Hub.IsTabOnScreen("PLAYERS") then
+			refreshPlayerList()
+		end
 		task.wait(1)
 	end
 end)
@@ -6150,13 +6325,21 @@ end)
 table.insert(Hub.CleanupCallbacks, restoreBoostDefaults)
 
 local fxTick = 0
+local debuffCheckTick = 0
 Hub.AddConn(RunService.Heartbeat:Connect(function(dt)
 	if not Hub.Alive then return end
 
 	-- Automatic Trance / Ashen / Lure movement lock while debuff is active.
 	-- Reason ownership: BOOST owns only "Debuff"; collector owns "SafeHold".
 	if Hub.Config.DebuffMoveLock then
-		local pullActive = Hub.HasActivePullDebuff()
+		-- Sample the debuff scan at 10 Hz instead of every heartbeat. Keeping the
+		-- previous lock state between samples avoids unlocking during the gap.
+		debuffCheckTick += dt
+		local pullActive = Hub.Runtime.LockReasons.Debuff
+		if debuffCheckTick >= 0.1 then
+			debuffCheckTick = 0
+			pullActive = Hub.HasActivePullDebuff()
+		end
 		if pullActive then
 			if not Hub.Runtime.LockReasons.Debuff then
 				Hub.SetDebuffLock(true, "Debuff")
@@ -6380,6 +6563,20 @@ for _, pair in safeIpairs(bindOrder) do
 	end)
 end
 
+-- Refreshes a tab's dynamic lists only when that tab becomes visible again,
+-- since background refresh loops now pause while their tab is off screen.
+Hub.OnTabSelected = function(tabName)
+	if not Hub.IsTabOnScreen(tabName) then return end
+	if tabName == "ROUND" then
+		if Hub.RefreshVendingUI then pcall(Hub.RefreshVendingUI) end
+		if Hub.RefreshShopUI then pcall(Hub.RefreshShopUI) end
+	elseif tabName == "ITEMS" then
+		if Hub.Items and Hub.Items.RefreshUI then pcall(Hub.Items.RefreshUI) end
+	elseif tabName == "PLAYERS" then
+		if Hub.RefreshPlayerList then pcall(Hub.RefreshPlayerList) end
+	end
+end
+
 Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if not Hub.Alive then return end
 
@@ -6416,6 +6613,10 @@ Hub.AddConn(UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	local kc = input.KeyCode
 	if kc == Hub.Keybinds.ToggleMenu then
 		main.Visible = not main.Visible
+		if main.Visible then
+			if Hub.RefreshConsoleLines then pcall(Hub.RefreshConsoleLines) end
+			if Hub.OnTabSelected and Hub.ActiveTabName then pcall(Hub.OnTabSelected, Hub.ActiveTabName) end
+		end
 	elseif kc == Hub.Keybinds.EntityESP then
 		Hub.Round.CycleEntityESP()
 	elseif kc == Hub.Keybinds.Shield then
