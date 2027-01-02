@@ -1902,7 +1902,7 @@ cHeader.Position = UDim2.new(0, 6, 0, 3)
 cHeader.BackgroundTransparency = 1
 
 local cTitle = Instance.new("TextLabel", cHeader)
-cTitle.Size = UDim2.new(0, 96, 1, 0)
+cTitle.Size = UDim2.new(0, 70, 1, 0)
 cTitle.BackgroundTransparency = 1
 cTitle.Text = "LIVE CONSOLE"
 cTitle.TextColor3 = T.TextSub
@@ -1911,24 +1911,29 @@ cTitle.TextSize = 10
 cTitle.TextXAlignment = Enum.TextXAlignment.Left
 trackLabel(cTitle, "TextSub")
 
+local btnCopyLog = Hub.MakeButton(cHeader, "COPY LOGS", T.BgCard, T.Accent)
+btnCopyLog.Size = UDim2.new(0, 62, 0, 20)
+btnCopyLog.Position = UDim2.new(0, 74, 0.5, -10)
+btnCopyLog.TextSize = 9
+
 local btnAutoScroll = Hub.MakeButton(cHeader, "SCROLL: ON", T.AccentSoft, T.TextMain)
-btnAutoScroll.Size = UDim2.new(0, 74, 0, 20)
-btnAutoScroll.Position = UDim2.new(1, -296, 0.5, -10)
+btnAutoScroll.Size = UDim2.new(0, 66, 0, 20)
+btnAutoScroll.Position = UDim2.new(1, -268, 0.5, -10)
 btnAutoScroll.TextSize = 9
 
 local btnVerbosity = Hub.MakeButton(cHeader, "LOG: DETAILED", T.BgCard, T.Accent)
-btnVerbosity.Size = UDim2.new(0, 96, 0, 20)
-btnVerbosity.Position = UDim2.new(1, -218, 0.5, -10)
+btnVerbosity.Size = UDim2.new(0, 88, 0, 20)
+btnVerbosity.Position = UDim2.new(1, -198, 0.5, -10)
 btnVerbosity.TextSize = 9
 
 local btnClearLog = Hub.MakeButton(cHeader, "CLEAR", T.BgCard, T.TextSub)
-btnClearLog.Size = UDim2.new(0, 48, 0, 20)
-btnClearLog.Position = UDim2.new(1, -118, 0.5, -10)
+btnClearLog.Size = UDim2.new(0, 44, 0, 20)
+btnClearLog.Position = UDim2.new(1, -106, 0.5, -10)
 btnClearLog.TextSize = 9
 
 local btnPopConsole = Hub.MakeButton(cHeader, "POP OUT", T.BgCard, T.TextSub)
-btnPopConsole.Size = UDim2.new(0, 64, 0, 20)
-btnPopConsole.Position = UDim2.new(1, -66, 0.5, -10)
+btnPopConsole.Size = UDim2.new(0, 56, 0, 20)
+btnPopConsole.Position = UDim2.new(1, -58, 0.5, -10)
 btnPopConsole.TextSize = 9
 
 local cScroll = Instance.new("ScrollingFrame", consoleInner)
@@ -1966,7 +1971,9 @@ local function consoleRowColor(level)
 end
 
 local function makeConsoleRow(level, text)
-	local l = Instance.new("TextLabel", cScroll)
+	-- Read-only TextBox: looks like a label but lets the user drag-select text
+	-- and copy with Ctrl+C / the context menu.
+	local l = Instance.new("TextBox", cScroll)
 	l.Name = "LogRow"
 	l.Size = UDim2.new(1, -18, 0, 14)
 	l.AutomaticSize = Enum.AutomaticSize.Y
@@ -1975,6 +1982,10 @@ local function makeConsoleRow(level, text)
 	l.TextSize = 10
 	l.TextWrapped = true
 	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.TextEditable = false
+	l.ClearTextOnFocus = false
+	l.MultiLine = true
+	l.Active = true
 	l.Text = text
 	l.TextColor3 = consoleRowColor(level)
 	consoleOrder += 1
@@ -2005,7 +2016,7 @@ end
 
 local function rebuildConsoleLines()
 	for _, ch in safeIpairs(cScroll:GetChildren()) do
-		if ch:IsA("TextLabel") then ch:Destroy() end
+		if ch:IsA("TextBox") or ch:IsA("TextLabel") then ch:Destroy() end
 	end
 	table.clear(consoleRows)
 	table.clear(pendingConsoleLines)
@@ -2079,6 +2090,49 @@ btnClearLog.MouseButton1Click:Connect(function()
 	table.clear(Hub.LogHistory)
 	rebuildConsoleLines()
 end)
+
+local copyResetToken = 0
+local function copyVisibleLogsToClipboard()
+	local lines = {}
+	local currentRank = LEVEL_RANK[Hub.Verbosity] or 2
+	for i = 1, #Hub.LogHistory do
+		local entry = Hub.LogHistory[i]
+		if entry and (LEVEL_RANK[entry.level] or 2) <= currentRank then
+			lines[#lines + 1] = entry.text
+		end
+	end
+	local copied = false
+	if #lines > 0 then
+		local fn = nil
+		if type(setclipboard) == "function" then
+			fn = setclipboard
+		elseif type(toclipboard) == "function" then
+			fn = toclipboard
+		end
+		if fn then
+			local ok, res = pcall(fn, table.concat(lines, "\n"))
+			copied = ok and (res ~= false)
+		end
+	end
+	copyResetToken += 1
+	local token = copyResetToken
+	if #lines == 0 then
+		btnCopyLog.Text = "EMPTY"
+		btnCopyLog.BackgroundColor3 = T.Warning
+	elseif copied then
+		btnCopyLog.Text = "COPIED!"
+		btnCopyLog.BackgroundColor3 = T.Success
+	else
+		btnCopyLog.Text = "NO CLIP"
+		btnCopyLog.BackgroundColor3 = T.Warning
+	end
+	task.delay(1.3, function()
+		if token ~= copyResetToken or not btnCopyLog.Parent then return end
+		btnCopyLog.Text = "COPY LOGS"
+		btnCopyLog.BackgroundColor3 = T.BgCard
+	end)
+end
+btnCopyLog.MouseButton1Click:Connect(copyVisibleLogsToClipboard)
 
 local consoleFloat = nil
 btnPopConsole.MouseButton1Click:Connect(function()
@@ -3966,8 +4020,24 @@ local function parseDigLootMessage(txt)
 	return nil, false
 end
 
+-- Shared between the chat listener and Cat Quest turn-in verification.
+Hub.CatRewardState = { awaiting = false, confirmedAt = 0, deadline = 0 }
+
 Hub.AddConn(TextChatService.MessageReceived:Connect(function(msg)
-	if not Hub.Alive or not (Hub.Lobby.AutoDigOn or isRecentlyDigging) then return end
+	if not Hub.Alive then return end
+	if msg.TextSource == nil then
+		local rewardState = Hub.CatRewardState
+		if rewardState and rewardState.awaiting and os.clock() <= rewardState.deadline then
+			local sysTxt = string.lower(stripRichText(msg.Text or ""))
+			if string.find(sysTxt, "rewarded with", 1, true)
+				or (string.find(sysTxt, "kitty", 1, true) and string.find(sysTxt, "reward", 1, true))
+				or (string.find(sysTxt, "cat quest", 1, true) and (string.find(sysTxt, "complete", 1, true) or string.find(sysTxt, "finish", 1, true))) then
+				rewardState.confirmedAt = os.clock()
+				rewardState.awaiting = false
+			end
+		end
+	end
+	if not (Hub.Lobby.AutoDigOn or isRecentlyDigging) then return end
 	if msg.TextSource then return end
 
 	local txt = stripRichText(msg.Text or "")
@@ -4901,8 +4971,17 @@ local function interactWithCatDummy(mode)
 	local abortFn = function()
 		return not (Hub.Alive and Hub.Lobby.AutoCatOn and Hub.IsCharacterAlive(player.Character))
 	end
+	local rewardState = Hub.CatRewardState
+	if mode == "TURNIN" then
+		rewardState.awaiting = true
+		rewardState.confirmedAt = 0
+		rewardState.deadline = os.clock() + 12
+	else
+		rewardState.awaiting = false
+	end
 	local triggered = triggerCatPrompt(prompt, abortFn)
 	if not triggered then
+		if mode == "TURNIN" then rewardState.awaiting = false end
 		Hub.Log("BASIC", "CatQuest", "Cat Dummy prompt trigger failed (" .. tostring(mode) .. ").")
 		closeCatDialog()
 		return "ERROR"
@@ -5007,10 +5086,16 @@ local function interactWithCatDummy(mode)
 			-- A follow-up reward dialog may remain open, so dialog closure alone
 			-- is neither required nor sufficient.
 			local cats = getActiveCats(pos, {}, {})
-			local waitDeadline = os.clock() + 2.5
-			while #cats > 0 and os.clock() < waitDeadline and Hub.Alive and Hub.Lobby.AutoCatOn do
+			local waitDeadline = os.clock() + 5.0
+			while #cats > 0 and rewardState.confirmedAt <= 0 and os.clock() < waitDeadline and Hub.Alive and Hub.Lobby.AutoCatOn do
 				task.wait(0.2)
 				cats = getActiveCats(pos, {}, {})
+			end
+			local rewardConfirmed = rewardState.confirmedAt > 0
+			rewardState.awaiting = false
+			if rewardConfirmed then
+				Hub.Log("DETAILED", "CatQuest", "Turn-in interaction confirmed via reward chat (" .. tostring(#cats) .. " active cats remain; dialogStillOpen=" .. tostring(dialogStillOpen) .. ").")
+				return "TURNED_IN"
 			end
 			if #cats == 0 then
 				Hub.Log("DETAILED", "CatQuest", "Turn-in interaction confirmed (0 active cats remain; dialogStillOpen=" .. tostring(dialogStillOpen) .. ").")
@@ -5019,6 +5104,7 @@ local function interactWithCatDummy(mode)
 			Hub.Log("BASIC", "CatQuest", "Turn-in not confirmed; " .. tostring(#cats) .. " active cats still remain (dialogStillOpen=" .. tostring(dialogStillOpen) .. ").")
 			return "TIMEOUT"
 		end
+		rewardState.awaiting = false
 		Hub.Log("BASIC", "CatQuest", "Turn-in interaction not confirmed (sawDialog=" .. tostring(sawDialog) .. ", clicks=" .. tostring(clickedCount) .. ", positive=" .. tostring(positiveClicks) .. ", dialogStillOpen=" .. tostring(dialogStillOpen) .. ").")
 		return "TIMEOUT"
 	end
